@@ -130,6 +130,25 @@ app.post("/api/tasks/reorder", async (req, reply) => {
   return json(reply, { ok: true });
 });
 
+// 批量改任务分组：分组管理面板的重命名 / 删除都落到这里（group 传 "" 即摘除分组）。
+// 分组不参与调度计算，改完无需重排 next_run_at。
+app.post("/api/tasks/batch-group", async (req, reply) => {
+  const d = (req.body || {}) as any;
+  const ids: unknown = d.ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.some((x) => !Number.isInteger(x))) {
+    return fail(reply, "ids 必须是非空的任务 id 数组");
+  }
+  const group = String(d.group ?? "").trim().slice(0, 50);
+  let updated = 0;
+  await mutate((db: StoreData) => {
+    for (const t of db.tasks) {
+      if ((ids as number[]).includes(t.id)) { t.group = group; updated++; }
+    }
+  });
+  scheduleMutationSync();
+  return json(reply, { ok: true, updated });
+});
+
 app.put("/api/tasks/:id", async (req, reply) => {
   const id = Number((req.params as any).id);
   let f: TaskFields;

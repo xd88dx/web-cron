@@ -47,15 +47,21 @@ tr:hover td{background:#fafbfd}
 .filterbar select,.filterbar .ftext{border:1px solid var(--line);border-radius:8px;padding:5px 8px;font-size:13px;background:#fff;color:var(--txt)}
 .filterbar .ftext{width:200px}
 .filterbar .ftext:focus{outline:none;border-color:var(--blue)}
-/* 自定义分组下拉（combobox）：点开为面板列表，末项内嵌输入框 + ＋ 添加 */
+/* 自定义分组下拉（combobox）：面板内每项带 改/删 按钮，增删改都在面板内完成 */
 .combo{position:relative}
 .combo-box{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;background:#fff;color:var(--txt);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;user-select:none}
 .combo-box:hover{border-color:var(--blue)}
 .combo-caret{color:var(--muted);font-size:11px}
 .combo-pop{position:absolute;top:calc(100% + 4px);left:0;right:0;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 30px rgba(15,23,42,.18);z-index:30;max-height:220px;overflow:auto;padding:4px}
-.combo-item{padding:7px 10px;font-size:13px;border-radius:7px;cursor:pointer}
+.combo-item{display:flex;align-items:center;gap:4px;padding:3px 4px 3px 6px;font-size:13px;border-radius:7px}
 .combo-item:hover{background:#f1f5f9}
-.combo-item.on{background:#f1f5f9;font-weight:600}
+.combo-item .cname{flex:1;cursor:pointer;padding:4px 6px;border-radius:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.combo-item .cname:hover{background:#e8edf4}
+.combo-item .cname.on{font-weight:700}
+.combo-item .mini{padding:1px 6px;font-size:11px;flex:none}
+.combo-rename{display:flex;gap:6px;flex:1;align-items:center}
+.combo-rename input{flex:1;border:1px solid var(--line);border-radius:7px;padding:6px 8px;font-size:13px;min-width:0}
+.combo-rename input:focus{outline:none;border-color:var(--blue)}
 .combo-add{display:flex;gap:6px;padding:6px 4px 4px;border-top:1px solid var(--line);margin-top:4px;position:sticky;bottom:0;background:#fff}
 .combo-add input{flex:1;border:1px solid var(--line);border-radius:7px;padding:6px 8px;font-size:13px;min-width:0}
 .combo-add input:focus{outline:none;border-color:var(--blue)}
@@ -257,21 +263,35 @@ function resetFilter(){
   $('filterText').value=''; $('filterEnabled').value=''; $('filterGroup').value='';
   render(LASTDATA);
 }
-// 自定义分组下拉（combobox）：fGroup 为隐藏 input 存值，面板末项内嵌「输入框 + ＋」添加自定义分组
+// 自定义分组下拉（combobox）：fGroup 隐藏 input 存值；面板内每项带 改/删，
+// 重命名/删除走 /api/tasks/batch-group 作用于整组任务（重命名撞名即合并，先确认）。
 var sessionGroups=[]; // 经 ＋ 新建、尚未随任务保存的分组（自动刷新重建选项时保留）
+var renamingGroup=null;
 function refreshGroupCombo(){
   var v=$('fGroup').value||'';
   var gs=distinctGroups(TASKS).slice();
   for(var i=0;i<sessionGroups.length;i++) if(gs.indexOf(sessionGroups[i])<0) gs.push(sessionGroups[i]);
   gs.sort();
   $('groupComboLabel').textContent = v || '无分组';
-  var html='<div class="combo-item'+(v?'':' on')+'" data-v="" onclick="groupComboPick(this)">无分组</div>';
-  for(var i=0;i<gs.length;i++) html+='<div class="combo-item'+(gs[i]===v?' on':'')+'" data-v="'+esc(gs[i])+'" onclick="groupComboPick(this)">'+esc(gs[i])+'</div>';
+  var html='<div class="combo-item"><span class="cname'+(v?'':' on')+'" data-v="" onclick="groupComboPick(this)">无分组</span></div>';
+  for(var i=0;i<gs.length;i++){
+    var g=gs[i], gv=esc(g);
+    if(renamingGroup===g){
+      html+='<div class="combo-item"><div class="combo-rename">'+
+        '<input id="groupRenameInput" value="'+gv+'" onkeydown="if(event.key===\'Enter\'){event.preventDefault();groupRenameApply();}else if(event.key===\'Escape\'){renamingGroup=null;refreshGroupCombo();}">'+
+        '<button class="mini" onclick="groupRenameApply()" title="确认修改">✓</button></div></div>';
+    }else{
+      html+='<div class="combo-item"><span class="cname'+(g===v?' on':'')+'" data-v="'+gv+'" onclick="groupComboPick(this)" title="'+gv+'">'+gv+'</span>'+
+        '<button class="mini" data-v="'+gv+'" onclick="groupRenameStart(this)" title="重命名">'+svgIcon('edit')+'</button>'+
+        '<button class="mini" data-v="'+gv+'" onclick="groupDelete(this)" title="删除分组">'+svgIcon('del')+'</button></div>';
+    }
+  }
   $('groupComboItems').innerHTML=html;
 }
 function groupComboToggle(){
   var pop=$('groupComboPop');
   if(pop.classList.contains('hidden')){
+    renamingGroup=null;
     refreshGroupCombo();
     $('groupAddInput').value='';
     pop.classList.remove('hidden');
@@ -292,6 +312,64 @@ function groupComboAdd(){
   $('fGroup').value=name;
   refreshGroupCombo();
   $('groupComboPop').classList.add('hidden');
+}
+function groupRenameStart(btn){
+  renamingGroup=btn.getAttribute('data-v');
+  refreshGroupCombo();
+  var inp=$('groupRenameInput');
+  if(inp){ inp.focus(); inp.select(); }
+}
+async function groupRenameApply(){
+  var from=renamingGroup;
+  if(!from) return;
+  var to=($('groupRenameInput').value||'').trim();
+  if(!to || to===from){ renamingGroup=null; refreshGroupCombo(); return; }
+  var merge=distinctGroups(TASKS).indexOf(to)>=0;
+  if(merge && !confirm('分组「'+to+'」已存在，重命名将把两组合并，确认？')) return;
+  var ids=TASKS.filter(function(t){return t.group===from;}).map(function(t){return t.id;});
+  if(!ids.length){
+    // 会话内 ＋ 新建、尚未随任务保存的分组：无任务可批量改，本地改名即可
+    var si=sessionGroups.indexOf(from);
+    if(si>=0) sessionGroups[si]=to;
+    if($('fGroup').value===from) $('fGroup').value=to;
+    renamingGroup=null;
+    refreshGroupCombo();
+    toast('已重命名');
+    return;
+  }
+  try{
+    await api('/api/tasks/batch-group',{method:'POST',body:JSON.stringify({ids:ids,group:to})});
+    renamingGroup=null;
+    var si=sessionGroups.indexOf(from);
+    if(si>=0) sessionGroups[si]=to;
+    if($('fGroup').value===from) $('fGroup').value=to; // 正在编辑的任务若属于该组，同步当前值
+    toast('已重命名'+(merge?'（两组已合并）':''));
+    await load();
+    refreshGroupCombo();
+  }catch(e){ toast('重命名失败: '+e.message); }
+}
+async function groupDelete(btn){
+  var name=btn.getAttribute('data-v');
+  var ids=TASKS.filter(function(t){return t.group===name;}).map(function(t){return t.id;});
+  if(!ids.length){
+    // 会话内新建、无任务的分组：本地移除即可
+    var si=sessionGroups.indexOf(name);
+    if(si>=0) sessionGroups.splice(si,1);
+    if($('fGroup').value===name) $('fGroup').value='';
+    refreshGroupCombo();
+    toast('分组已删除');
+    return;
+  }
+  if(!confirm('删除分组「'+name+'」？其中 '+ids.length+' 个任务将变为无分组（任务本身保留）。')) return;
+  try{
+    await api('/api/tasks/batch-group',{method:'POST',body:JSON.stringify({ids:ids,group:''})});
+    var si=sessionGroups.indexOf(name);
+    if(si>=0) sessionGroups.splice(si,1);
+    if($('fGroup').value===name) $('fGroup').value='';
+    toast('分组已删除');
+    await load();
+    refreshGroupCombo();
+  }catch(e){ toast('删除失败: '+e.message); }
 }
 function lastBadge(t){
   if(t.last_run_at == null) return '<span class="badge idle">未运行</span>';
@@ -505,9 +583,14 @@ async function doExport(){
 }
 $('btnSave').onclick=save;
 // 分组下拉面板：点击面板外自动收起
+// 面板外点击自动收起。注意：点 改/删 后 refreshGroupCombo 会重建面板内容，原按钮节点已
+// 分离，contains(e.target) 会误判为面板外点击把面板瞬间收起——改用 composedPath 判定。
 document.addEventListener('click', function(e){
   var pop=$('groupComboPop');
-  if(pop && !pop.classList.contains('hidden') && !$('groupCombo').contains(e.target)) pop.classList.add('hidden');
+  if(pop && !pop.classList.contains('hidden')){
+    var path=e.composedPath ? e.composedPath() : [];
+    if(path.indexOf($('groupCombo'))<0) pop.classList.add('hidden');
+  }
 });
 $('btnNew').onclick=function(){openEdit(null);};
 $('btnLogout').onclick=function(){ localStorage.removeItem('cw_pwd'); location.reload(); };

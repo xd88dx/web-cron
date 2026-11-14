@@ -513,6 +513,27 @@ def reorder_tasks():
     return jsonify(ok=True)
 
 
+@app.post("/api/tasks/batch-group")
+def batch_group_tasks():
+    """批量改任务分组：分组管理面板的重命名 / 删除都落到这里（group 传 "" 即摘除分组）"""
+    data = request.get_json(force=True, silent=True) or {}
+    ids = data.get("ids")
+    if (not isinstance(ids, list) or not ids
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in ids)):
+        return jsonify(error="ids 必须是非空的任务 id 数组"), 400
+    group = str(data.get("group") or "").strip()[:50]
+    with closing(db()) as conn:
+        marks = ",".join("?" for _ in ids)
+        cur = conn.execute(
+            f'UPDATE tasks SET "group"=? WHERE id IN ({marks})',
+            [group, *ids],
+        )
+        conn.commit()
+        updated = cur.rowcount
+    schedule_mutation_sync()
+    return jsonify(ok=True, updated=updated)
+
+
 @app.put("/api/tasks/<int:task_id>")
 def update_task(task_id):
     data = request.get_json(force=True, silent=True) or {}

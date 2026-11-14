@@ -559,6 +559,22 @@ async function handleApi(req, env, url, ctx) {
   }
 
   // 拖拽排序持久化：ids 必须恰好是全部任务 id 的一个排列，按数组顺序写入 sort_order
+  // 批量改任务分组：分组管理面板的重命名 / 删除都落到这里（group 传 "" 即摘除分组）
+  if (p === "/api/tasks/batch-group" && method === "POST") {
+    const d = await body();
+    const ids = Array.isArray(d.ids) ? d.ids : [];
+    if (!ids.length || ids.some((x) => !Number.isInteger(x))) {
+      return fail("ids 必须是非空的任务 id 数组");
+    }
+    const group = String(d.group ?? "").trim().slice(0, 50);
+    const marks = ids.map(() => "?").join(",");
+    const r = await env.DB.prepare(
+      `UPDATE tasks SET "group"=? WHERE id IN (${marks})`
+    ).bind(group, ...ids).run();
+    syncLater();
+    return json({ ok: true, updated: r?.meta?.changes ?? 0 });
+  }
+
   if (p === "/api/tasks/reorder" && method === "POST") {
     const d = await body();
     const ids = Array.isArray(d.ids) ? d.ids : [];

@@ -1,6 +1,6 @@
 # web-cron · Cloudflare Worker 版
 
-定时访问设定网址的调度器，运行在 Cloudflare Workers + D1 + Cron Triggers 上，无需服务器。
+定时访问设定网址的 Web Cron 定时任务管理，运行在 Cloudflare Workers + D1 + Cron Triggers 上，无需服务器。
 **本目录是仓库根目录完整版（Node 主线）的功能阉割版**：只保留纯 HTTP 保活，砍掉浏览器仿真相关能力。
 
 ## 与完整版的功能边界

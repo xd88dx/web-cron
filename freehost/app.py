@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-web-cron - 多功能 Cron 定时任务调度器（定时访问设定的网址）
+web-cron - 多功能 Cron 定时任务管理（定时访问设定的网址）
 技术栈: Flask + APScheduler + SQLite，无其他重依赖，适合免费托管平台部署。
 
 环境变量:

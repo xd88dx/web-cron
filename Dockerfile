@@ -1,4 +1,4 @@
-# web-cron —— 多功能 cron 调度器（HTTP + 真实浏览器仿真）
+# web-cron —— 多功能定时任务管理（HTTP + 真实浏览器仿真）
 # 官方 Playwright 镜像已含 Chromium 与系统依赖，但不含 playwright npm 包，
 # 且镜像 tag 必须与 playwright 包版本一致，否则运行时找不到浏览器可执行文件。
 # 该基础镜像官方提供 linux/amd64 与 linux/arm64 两种 manifest（已用 buildx imagetools 核实）。

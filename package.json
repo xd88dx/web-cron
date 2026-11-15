@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "多功能 cron 调度器：定时访问设定网址，支持 HTTP 请求与真实浏览器仿真双模式",
+  "description": "多功能定时任务管理：定时访问设定网址，支持 HTTP 请求与真实浏览器仿真双模式",
   "engines": {
     "node": ">=22"
   },

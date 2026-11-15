@@ -5,7 +5,8 @@ export const HTML = String.raw`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Web 定时任务</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232563eb'/%3E%3Ccircle cx='32' cy='32' r='19' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M32 20v13l9 6' fill='none' stroke='%23fff' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<title>Web Cron</title>
 <style>
 :root{--bg:#f4f6fb;--card:#fff;--line:#e5e9f2;--txt:#1f2937;--muted:#6b7280;--blue:#2563eb;--green:#16a34a;--green-bg:#f0fdf4;--red:#dc2626;--red-bg:#fef2f2;--gray-bg:#f3f4f6;--shadow:0 1px 3px rgba(16,24,40,.08)}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -102,7 +103,7 @@ td .muted{margin-top:3px}
 </head>
 <body>
 <header>
-  <div class="brand">⏰ web-cron <small>多功能定时任务调度器</small></div>
+  <div class="brand">⏰ web-cron <small>多功能定时任务管理</small></div>
   <div class="hd-actions">
     <button id="btnExport">导出备份</button>
     <button id="btnImport">导入备份</button>

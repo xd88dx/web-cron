@@ -32,6 +32,7 @@ const CONFIG_FIELDS = [
   "browser_dwell_ms", "browser_proxy", "browser_ua",
   "browser_screenshot", "http_fallback_browser",
   "ssh_host", "ssh_port", "ssh_user", "ssh_command",
+  "ssh_random_noop",
   "ssh_auth", "ssh_password", "ssh_key_name",
 ] as const;
 

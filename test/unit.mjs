@@ -9,7 +9,7 @@ import {
 import { looksLikeChallenge, shouldFallback } from "../dist/http.js";
 import { configHash, hashLikeLocal, mergeRemoteKeys } from "../dist/gistsync.js";
 import { validateTask } from "../dist/validate.js";
-import { resolveSshAuth } from "../dist/ssh.js";
+import { resolveSshAuth, decorateSshCommand } from "../dist/ssh.js";
 
 let pass = 0;
 function t(name, fn) {
@@ -213,6 +213,7 @@ function cfg(over) {
     timeout_seconds: 30, retries: 0, enabled: 1, sort_order: 1,
     mode: "http",
     ssh_host: "", ssh_port: 22, ssh_user: "", ssh_command: "",
+    ssh_random_noop: 0,
     ssh_auth: "password", ssh_password: "", ssh_key_name: "",
     browser_wait_until: "domcontentloaded", browser_wait_selector: "",
     browser_assert: "", browser_dwell_ms: 0, browser_proxy: "", browser_ua: "",
@@ -251,6 +252,7 @@ t("指纹：SSH 字段变化（主机/密码）会改变", () => {
   const base = configHash([cfg({ id: 1 })]);
   assert.notEqual(base, configHash([cfg({ id: 1, ssh_host: "h2.example.com" })]));
   assert.notEqual(base, configHash([cfg({ id: 1, ssh_password: "p2" })]));
+  assert.notEqual(base, configHash([cfg({ id: 1, ssh_random_noop: 1 })]));
 });
 t("指纹：分组变化会改变；Gist 侧缺 group 字段规范化后与本地空分组一致", () => {
   const base = configHash([cfg({ id: 1 })]);
@@ -340,6 +342,21 @@ t("resolveSshAuth：密钥名称不存在时报错并提示去管理密钥添加
     () => resolveSshAuth(sshCfg({ ssh_auth: "key", ssh_key_name: "ghost" }), []),
     /密钥不存在：ghost/,
   );
+});
+t("decorateSshCommand：1~3 个 no-op 前缀，原命令完整保留在末尾", () => {
+  for (let i = 0; i < 30; i++) {
+    const out = decorateSshCommand("true");
+    assert.match(out, /^(?:(?:true|: \d+); ){1,3}true$/);
+  }
+});
+t("decorateSshCommand：多次调用命令串不同", () => {
+  const seen = new Set();
+  for (let i = 0; i < 40; i++) seen.add(decorateSshCommand("true"));
+  assert.ok(seen.size > 1);
+});
+t("decorateSshCommand：含引号/&&/多行的原命令只做前缀，不被改写", () => {
+  const cmd = `echo "a b" && printf '%s' "$HOME"`;
+  assert.ok(decorateSshCommand(cmd).endsWith("; " + cmd));
 });
 
 console.log("\n通过 " + pass + " 项" + (process.exitCode ? "（有失败）" : "，全部通过"));

@@ -198,6 +198,8 @@ Client Hints 会被置空（Chromium 无法真正删除该头），`navigator.us
 - 固定附加 `-o BatchMode=yes -o StrictHostKeyChecking=no`（不校验主机指纹，等价 StrictHostKeyChecking=no）；
   超时秒数同时作为连接与命令总超时；成功 = 远程命令 exit 0，退出码记入状态列，stdout/stderr 前 2000 字符入日志
 - 失败重试 / 随机加时 / 间隔与 cron 调度 / Gist 同步对 SSH 任务同样生效（url 形如 `ssh://user@host:port`）
+- **随机 no-op 前缀**（可选，勾选「远程命令」后的复选框）：每次执行前随机拼 1~3 个 `true` / `:` 到原命令前面，
+  每次命令串不同；只做前缀，退出码与输出仍由原命令决定，不产生输出、不制造 CPU 负载。表单预览显示原文，前缀只在执行时拼接
 
 **SSH 专属限制**：
 
@@ -209,7 +211,7 @@ Client Hints 会被置空（Chromium 无法真正删除该头），`navigator.us
 ## 验证
 
 ```bash
-npm run build && npm test     # 51 项纯逻辑单测（cron / 时区 / 随机加时 / UA / 请求头 / 浏览器身份自洽 / 挑战页判定 / SSH 校验与认证解析）
+npm run build && npm test     # 61 项纯逻辑单测（cron / 时区 / 随机加时 / UA / 请求头 / 浏览器身份自洽 / 挑战页判定 / SSH 校验、认证解析与随机前缀）
 ```
 
 端到端手动验证：创建 HTTP 任务 → 立即执行 → 查看日志；创建浏览器任务 → 确认 `navigator.webdriver` 被删除、Cookie 跨两次执行保留；把 `next_run_at` 改到过去触发定时链路；无 Chromium 环境确认降级路径。

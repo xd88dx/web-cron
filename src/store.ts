@@ -44,7 +44,7 @@ export function taskDefaults(): Omit<Task, "id" | "name" | "url"> {
     jitter_minutes: 0,
     timeout_seconds: 30, retries: 0, enabled: 1,
     mode: "http",
-    ssh_host: "", ssh_port: 22, ssh_user: "", ssh_command: "",
+    ssh_host: "", ssh_port: 22, ssh_user: "", ssh_command: "", ssh_random_noop: 0,
     ssh_auth: "password", ssh_password: "", ssh_key_name: "",
     browser_wait_until: "domcontentloaded",
     browser_wait_selector: "", browser_assert: "", browser_dwell_ms: 0,

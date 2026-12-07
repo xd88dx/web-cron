@@ -29,6 +29,8 @@ export interface Task {
   ssh_port: number;
   ssh_user: string;
   ssh_command: string;
+  // 每次执行前随机附加 1~3 个 no-op（true / :），只改变命令串，不影响退出码与输出
+  ssh_random_noop: number;
   ssh_auth: SshAuth;
   ssh_password: string;
   ssh_key_name: string;

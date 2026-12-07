@@ -232,6 +232,7 @@ td .muted{margin-top:3px}
         </div>
       </div>
       <div class="frow"><label>远程命令 *</label><input id="fSshCommand" placeholder="true" oninput="refreshSshPreview()"></div>
+      <div class="frow"><label class="checkline"><input type="checkbox" id="fSshRandom"> 每次执行前随机附加无害命令（true / :，只改命令串，不影响退出码与输出）</label></div>
       <div class="frow"><label>预期命令（实时反显，可粘贴 ssh 命令自动回填）</label>
         <textarea id="fSshPreview" style="font-family:monospace;min-height:48px" oninput="onSshPreviewInput()" placeholder="ssh -p 2222 user@host true"></textarea>
       </div>
@@ -706,6 +707,7 @@ function openEdit(id){
   $('fSshPort').value=t.ssh_port==null?22:t.ssh_port;
   $('fSshUser').value=t.ssh_user||'';
   $('fSshCommand').value=t.ssh_command||'';
+  $('fSshRandom').checked=!!t.ssh_random_noop;
   $('fSshAuth').value=t.ssh_auth||'password';
   $('fSshPassword').value=t.ssh_password||'';
   fillSshKeySelect(t.ssh_key_name||'');
@@ -751,6 +753,7 @@ function save(){
     mode:$('fMode').value,
     ssh_host:$('fSshHost').value, ssh_port:+$('fSshPort').value||22,
     ssh_user:$('fSshUser').value, ssh_command:$('fSshCommand').value,
+    ssh_random_noop:$('fSshRandom').checked?1:0,
     ssh_auth:$('fSshAuth').value, ssh_password:$('fSshPassword').value,
     ssh_key_name:$('fSshKey').value,
     browser_wait_until:$('fWaitUntil').value,

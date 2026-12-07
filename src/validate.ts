@@ -11,6 +11,7 @@ export type TaskFields = Pick<
   | "schedule_type" | "interval_minutes" | "cron_expr" | "jitter_minutes"
   | "timeout_seconds" | "retries" | "mode"
   | "ssh_host" | "ssh_port" | "ssh_user" | "ssh_command"
+  | "ssh_random_noop"
   | "ssh_auth" | "ssh_password" | "ssh_key_name"
   | "browser_wait_until" | "browser_wait_selector" | "browser_assert"
   | "browser_dwell_ms" | "browser_proxy" | "browser_ua"
@@ -78,7 +79,9 @@ export function validateTask(data: any): TaskFields {
     timeout_seconds: int(d.timeout_seconds, 30, 1, 120),
     retries: int(d.retries, 0, 0, 5),
     mode,
-    ssh_host, ssh_port, ssh_user, ssh_command, ssh_auth,
+    ssh_host, ssh_port, ssh_user, ssh_command,
+    ssh_random_noop: d.ssh_random_noop ? 1 : 0,
+    ssh_auth,
     ssh_password: String(d.ssh_password || ""),
     ssh_key_name: String(d.ssh_key_name || "").trim(),
     browser_wait_until: WAIT_UNTILS.includes(waitUntil) ? waitUntil : "domcontentloaded",

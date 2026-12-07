@@ -1,6 +1,7 @@
 // ssh.ts —— SSH 命令执行（ssh2 纯 JS 库，密码 / 私钥两种认证，Windows/Linux 行为一致）
 // 任务按名称引用密钥（ssh_key_name）；密钥随 Gist 在多部署间同步，导出备份不含密钥。
 import { Client } from "ssh2";
+import { randomInt } from "node:crypto";
 import type { Task, SshKey, ExecResult } from "./types.js";
 
 export type ResolvedAuth =
@@ -17,6 +18,19 @@ export function resolveSshAuth(task: Task, keys: SshKey[]): ResolvedAuth {
     return { kind: "key", privateKey: k.private_key, passphrase: k.passphrase };
   }
   return { kind: "password", password: task.ssh_password };
+}
+
+// 随机无害前缀（任务开关 ssh_random_noop 开启时生效）：在原命令前拼 1~3 个 no-op。
+// 只能前缀不能后缀——ssh exec 返回远程 shell 最后一条命令的退出码，后缀 no-op 会把非 0 吞成 0。
+// 只用 POSIX / csh 都认的 true 与 :；不产生输出、不制造 CPU 负载（不碰平台的用量计量口径）。
+const NOOPS = [":", "true"] as const;
+export function decorateSshCommand(command: string): string {
+  const n = randomInt(1, 4);
+  const parts: string[] = [];
+  for (let i = 0; i < n; i++) {
+    parts.push(NOOPS[randomInt(NOOPS.length)] === ":" ? `: ${randomInt(1, 1e9)}` : "true");
+  }
+  return `${parts.join("; ")}; ${command}`;
 }
 
 function firstLine(text: string, max = 200): string {
@@ -64,7 +78,9 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
     });
     const res = await new Promise<{ code: number | null; out: string; err: string }>(
       (resolve, reject) => {
-        conn.exec(task.ssh_command, (err, stream) => {
+        const cmd = task.ssh_random_noop ? decorateSshCommand(task.ssh_command) : task.ssh_command;
+        if (task.ssh_random_noop) r.note = "SSH 命令（已随机附加 no-op 前缀）";
+        conn.exec(cmd, (err, stream) => {
           if (err) { reject(err); return; }
           let out = "", errBuf = "";
           stream.on("data", (c: Buffer) => { if (out.length < 8000) out += c.toString("utf8"); });

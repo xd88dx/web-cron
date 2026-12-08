@@ -9,7 +9,7 @@ import {
 import { looksLikeChallenge, shouldFallback } from "../dist/http.js";
 import { configHash, hashLikeLocal, mergeRemoteKeys } from "../dist/gistsync.js";
 import { validateTask } from "../dist/validate.js";
-import { resolveSshAuth, decorateSshCommand } from "../dist/ssh.js";
+import { resolveSshAuth, decorateSshCommand, stripSurroundingQuotes } from "../dist/ssh.js";
 
 let pass = 0;
 function t(name, fn) {
@@ -357,6 +357,20 @@ t("decorateSshCommand：多次调用命令串不同", () => {
 t("decorateSshCommand：含引号/&&/多行的原命令只做前缀，不被改写", () => {
   const cmd = `echo "a b" && printf '%s' "$HOME"`;
   assert.ok(decorateSshCommand(cmd).endsWith("; " + cmd));
+});
+t("stripSurroundingQuotes：成对单/双引号剥离一层，内部引号与普通命令原样保留", () => {
+  assert.equal(stripSurroundingQuotes("'for i in 1; do :; done'"), "for i in 1; do :; done");
+  assert.equal(stripSurroundingQuotes('"echo hi"'), "echo hi");
+  assert.equal(stripSurroundingQuotes(" true "), "true");
+  assert.equal(stripSurroundingQuotes('sh -c "while :; do :; done"'), 'sh -c "while :; do :; done"');
+  assert.equal(stripSurroundingQuotes(`printf '%s' x`), `printf '%s' x`);
+  assert.equal(stripSurroundingQuotes("'"), "'");
+  assert.equal(stripSurroundingQuotes(""), "");
+});
+t("stripSurroundingQuotes：引号不配对或首尾不同型时不剥", () => {
+  assert.equal(stripSurroundingQuotes("'echo hi\""), "'echo hi\"");
+  assert.equal(stripSurroundingQuotes("\"echo hi'"), "\"echo hi'");
+  assert.equal(stripSurroundingQuotes("echo hi'"), "echo hi'");
 });
 
 console.log("\n通过 " + pass + " 项" + (process.exitCode ? "（有失败）" : "，全部通过"));

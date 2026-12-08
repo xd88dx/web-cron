@@ -33,6 +33,20 @@ export function decorateSshCommand(command: string): string {
   return `${parts.join("; ")}; ${command}`;
 }
 
+// 剥离命令首尾成对的单/双引号：用户常从 OpenSSH 命令行整体复制粘贴，外层引号会被带入存储；
+// conn.exec 原样直传，引号会让远端 shell 把整串当单个命令名执行（含斜杠时报 "No such file or directory"，exit 127）。
+// 只剥一层且要求首尾引号同型，命令内部引号不受影响。
+export function stripSurroundingQuotes(cmd: string): string {
+  const s = String(cmd || "").trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"')))
+  ) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 function firstLine(text: string, max = 200): string {
   const line = String(text || "").split(/\r?\n/).find((l) => l.trim()) || "";
   return line.trim().slice(0, max);
@@ -78,7 +92,8 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
     });
     const res = await new Promise<{ code: number | null; out: string; err: string }>(
       (resolve, reject) => {
-        const cmd = task.ssh_random_noop ? decorateSshCommand(task.ssh_command) : task.ssh_command;
+        const clean = stripSurroundingQuotes(task.ssh_command);
+        const cmd = task.ssh_random_noop ? decorateSshCommand(clean) : clean;
         if (task.ssh_random_noop) r.note = "SSH 命令（已随机附加 no-op 前缀）";
         conn.exec(cmd, (err, stream) => {
           if (err) { reject(err); return; }

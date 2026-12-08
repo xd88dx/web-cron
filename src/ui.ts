@@ -506,7 +506,11 @@ function refreshSshPreview(){
 // ConnectTimeout 映射到超时秒；BatchMode/StrictHostKeyChecking 及未知选项（含 -i）静默忽略。
 // 先做 shell 归一化：续行符（行尾 \ + 换行）还原为空格、连续空白折叠，兼容多行粘贴。
 function parseSshCmd(text){
-  var s=String(text||'').replace(/\\\s*\n\s*/g,' ').replace(/\s+/g,' ').trim().replace(/^ssh\s+/,'');
+  var s=String(text||'').replace(/\\\s*\n\s*/g,' ').replace(/\s+/g,' ').trim();
+  // 只有以 "ssh " 开头的才按 ssh 命令行解析；裸脚本/ssh:// 链接等一律不解析，
+  // 否则首词（如脚本的 "for"）会被误当主机名改写表单（曾导致 ENOTFOUND for）。
+  if(!/^ssh(\s|$)/.test(s)) return null;
+  s=s.replace(/^ssh\s+/,'');
   if(!s) return null;
   var port=null, user='', host=null, ct=null, m, rest=s;
   while(true){

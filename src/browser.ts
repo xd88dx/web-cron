@@ -22,7 +22,11 @@ export interface BrowserState {
 
 const MAX = Math.max(1, parseInt(process.env.BROWSER_MAX_CONCURRENCY || "2", 10) || 2);
 const IDLE_TTL = (parseInt(process.env.BROWSER_IDLE_TTL || "600", 10) || 600) * 1000;
-const TZ = process.env.APP_TIMEZONE || "Asia/Shanghai";
+const TZ = (() => {
+  const tz = process.env.APP_TIMEZONE || "Asia/Shanghai";
+  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return tz; }
+  catch { console.warn(`[browser] APP_TIMEZONE=${tz} 无效，回退 Asia/Shanghai`); return "Asia/Shanghai"; }
+})();
 
 let pw: any = null;
 let browser: any = null;
@@ -162,7 +166,10 @@ try {
 
 async function readStorageState(taskId: number): Promise<any | undefined> {
   try {
-    return JSON.parse(await fs.readFile(path.join(profilesDir(), `task_${taskId}.json`), "utf8"));
+    const p = path.join(profilesDir(), `task_${taskId}.json`);
+    const st = await fs.stat(p);
+    if (st.size > 2 * 1024 * 1024) return undefined; // 写入有 2MB 上限，读取同样设防
+    return JSON.parse(await fs.readFile(p, "utf8"));
   } catch { return undefined; }
 }
 
@@ -172,7 +179,7 @@ async function writeStorageState(context: any, taskId: number): Promise<void> {
     const text = JSON.stringify(st);
     if (text.length > 2 * 1024 * 1024) return; // 站点塞爆 localStorage 时不落盘
     const p = path.join(profilesDir(), `task_${taskId}.json`);
-    const tmp = p + ".tmp";
+    const tmp = p + "." + process.pid + "." + Date.now() + ".tmp";
     await fs.writeFile(tmp, text, "utf8");
     await fs.rename(tmp, p);
   } catch (e) {
@@ -186,8 +193,9 @@ async function runAssert(page: any, expr: string): Promise<{ pass: boolean; erro
     let pass = false;
     if (expr.startsWith("text:")) {
       const needle = expr.slice(5);
-      const body = await page.evaluate(() => document.body ? document.body.innerText : "");
-      pass = String(body).indexOf(needle) >= 0;
+      const body = await page.evaluate((needle: string) =>
+        document.body ? document.body.innerText.indexOf(needle) >= 0 : false, needle);
+      pass = Boolean(body);
     } else if (expr.startsWith("js:")) {
       // 死循环页面会让 evaluate 永不返回，套 5 秒超时
       pass = Boolean(await Promise.race([
@@ -214,25 +222,35 @@ function baseResult(): ExecResult {
 
 export async function executeBrowser(task: Task): Promise<ExecResult> {
   // 总时限兜底：goto/等选择器/唤醒/dwell/断言各自计时，叠加可远超
-  // timeout_seconds；超限强制结束，不让任务永久 running 占死信号量。
+  // timeout_seconds。超时不是竞速返回就完事——旧实现内层成僵尸继续占
+  // 信号量/context、与下一轮并发写同一 profile。超时主动 close context
+  // 迫使内层各 await 抛错收尾，并等它真正结束（宽限 5s）再返回，
+  // 信号量在内层 finally 释放，不被僵尸占满。
   const capMs = task.timeout_seconds * 1000 + (task.browser_dwell_ms || 0) + 30000;
+  let contextRef: any = null;
+  const inner = executeBrowserInner(task, (ctx) => { contextRef = ctx; });
   let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<ExecResult>((resolve) => {
-    timer = setTimeout(() => {
-      const r = baseResult();
-      r.error = "浏览器执行超时（总时限 " + Math.round(capMs / 1000) + "s）";
-      r.duration_ms = capMs;
-      resolve(r);
-    }, capMs);
+  const deadline = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), capMs);
   });
   try {
-    return await Promise.race([executeBrowserInner(task), deadline]);
+    const winner = await Promise.race([inner, deadline]);
+    if (winner !== "timeout") return winner;
+    if (contextRef) { try { await contextRef.close(); } catch { /* ignore */ } }
+    await Promise.race([
+      inner.catch(() => undefined),
+      new Promise((r) => setTimeout(r, 5000)),
+    ]);
+    const r = baseResult();
+    r.error = "浏览器执行超时（总时限 " + Math.round(capMs / 1000) + "s）";
+    r.duration_ms = capMs;
+    return r;
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-async function executeBrowserInner(task: Task): Promise<ExecResult> {
+async function executeBrowserInner(task: Task, onContext?: (ctx: any) => void): Promise<ExecResult> {
   const r = baseResult();
   const t0 = performance.now();
   await acquire();
@@ -270,6 +288,7 @@ async function executeBrowserInner(task: Task): Promise<ExecResult> {
       delete opts.storageState;
       context = await b.newContext(opts);
     }
+    if (onContext) onContext(context);
     await context.addInitScript(STEALTH_SCRIPT);
     await context.addInitScript(uaDataInitScript(identity));
     const page = await context.newPage();
@@ -318,8 +337,16 @@ async function executeBrowserInner(task: Task): Promise<ExecResult> {
     r.final_url = page.url();
     let title = "", content = "", bodyText = "";
     try { title = await page.title(); } catch { /* ignore */ }
-    try { content = await page.content(); } catch { /* ignore */ }
-    try { bodyText = await page.evaluate(() => document.body ? document.body.innerText : ""); } catch { /* ignore */ }
+    // 限量取：巨型 DOM 全量 content()/innerText 进内存可 OOM，
+    // snippet 2000 字 + 挑战判定 20000 字足够，页面侧直接截断。
+    try {
+      content = await page.evaluate(() =>
+        document.documentElement ? document.documentElement.outerHTML.slice(0, 20000) : "");
+    } catch { /* ignore */ }
+    try {
+      bodyText = await page.evaluate(() =>
+        document.body ? document.body.innerText.slice(0, 2000) : "");
+    } catch { /* ignore */ }
     r.page_title = String(title || "").slice(0, 300);
     r.snippet = String(bodyText || content).slice(0, 2000);
     r.challenge = looksLikeChallenge(r.page_title + " " + content.slice(0, 20000));

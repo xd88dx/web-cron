@@ -4,7 +4,7 @@
 
 典型场景：自建代理的伪装页若 10 分钟内无人访问会被服务商暂停，纯 HTTP 保活请求被判定为脚本而无法唤醒应用，此时用浏览器模式定时访问。
 
-技术栈：Node.js 22 + TypeScript + Fastify + Playwright + JSON 原子文件存储。
+技术栈：Node.js 22 + TypeScript + Fastify + Playwright + SQLite 增量存储（Node 内置 node:sqlite；旧 store.json 首次启动自动迁移为 store.db，原文件改名 .migrated.bak 保留）。
 仓库：`git@github.com:xd88dx/web-cron.git` · 镜像：`ghcr.io/xd88dx/web-cron`
 
 ## 版本说明
@@ -17,8 +17,8 @@
 | `worker/` | Cloudflare Worker 版 | 纯 HTTP，D1 + Cron Trigger，无浏览器仿真 |
 | `freehost/` | 免费托管 / 翼龙面板版（Python） | 纯 HTTP，Flask + APScheduler + SQLite，无浏览器仿真 |
 
-后两者是完整版的**功能阉割版**：保留任务 CRUD、启停、立即执行、间隔 / cron、失败重试、执行历史、统计、导出导入、密码保护；砍掉浏览器仿真、截图、Client Hints 身份一致性、HTTP→浏览器自动升级。三版 API 路径一致，导出的 JSON 备份可互相导入（导入只校验 `tasks`）。各版 README 里有完整对照表。
-`cron.ts` / `headers.ts` / `ui.ts` 由 Worker 版对应纯 JS 模块复制适配而来，cron 语义与请求头生成保持一致。
+后两者是完整版的**功能阉割版**：保留任务 CRUD、启停、立即执行、间隔 / cron、失败重试、执行历史、统计、导出导入、密码保护；砍掉浏览器仿真、截图、Client Hints 身份一致性、HTTP→浏览器自动升级。三版 API 路径一致，导出的 JSON 备份可互相导入（导入逐条校验、按名称+URL 去重、总数上限 1000；Node 版 ssh/browser 任务导入纯 HTTP 版会被跳过）。各版 README 里有完整对照表。
+三版 cron 语义统一为标准 cron（日与星期都受限时取 OR，如 `0 0 1 * 1` = 每月 1 号或每周一）；非法日期组合（如 2 月 31 日）保存时报错。
 
 ## 功能
 
@@ -36,7 +36,7 @@
 - **自动降级**：环境无 Chromium 时，浏览器模式任务自动按 HTTP 执行并在面板与日志中标注 `已降级`
 - 拟人化：UA 按任务固定（不再逐次随机）、`navigator.webdriver` 抹除、viewport/locale/timezone/dpr、每任务独立 `storageState` 持久化（跨次访问表现为回头客）、可选停留与滚动
 - **身份自洽**（浏览器模式）：UA / `sec-ch-ua` / `navigator.userAgentData` 由运行时 Chromium 主版本统一派生，避免「UA 说 Chrome/141、Client Hints 说 Chromium/156」这类真实浏览器不可能出现的矛盾。详见下方「浏览器身份一致性」
-- 密码保护：`PANEL_PASSWORD`（公网部署**必须设置**）
+- 密码保护：`PANEL_PASSWORD`（公网部署**必须设置**；登录签发 HttpOnly 会话 cookie，密码不存浏览器；未设密码且未显式设 `HOST` 时只绑 127.0.0.1）
 
 ## 本地运行（纯 HTTP 模式，无需浏览器）
 
@@ -125,10 +125,13 @@ PANEL_PASSWORD=your-password PORT=$PORT npm start
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PORT` | `8080` | 监听端口（平台自动注入时以平台为准） |
-| `HOST` | `0.0.0.0` | 监听地址 |
-| `PANEL_PASSWORD` | 空 | 管理密码，**公网必设**；前端用 `X-Auth` 头传递 |
+| `HOST` | 未设密码时 `127.0.0.1`，设密码时 `0.0.0.0` | 监听地址；显式设置则以设置为准 |
+| `PANEL_PASSWORD` | 空 | 管理密码，**公网必设**；登录后用 HttpOnly 会话 cookie，API 也兼容 `X-Auth` 头；认证失败统一限流 |
 | `APP_TIMEZONE` | `Asia/Shanghai` | cron 判定时区、浏览器 `timezoneId` |
-| `DATA_DIR` | `./data` | 数据目录（store.json / profiles / screenshots） |
+| `DATA_DIR` | `./data` | 数据目录（store.db / profiles / screenshots，目录 700、库文件 600） |
+| `MAX_CONCURRENT_TASKS` | `10` | 全局执行并发上限（等待队列有界，超限保持到期下轮派发） |
+| `BROWSER_WAKE_GATE` | 开 | 浏览器唤醒门控开关（设 `0` 关闭） |
+| `ALLOW_PRIVATE_TARGETS` | 空 | 设 `1` 放行云 metadata/link-local 目标（默认拦截防 SSRF；loopback/私网默认放行，面板登录者等价内网访问，务必设密码） |
 | `BROWSER_MAX_CONCURRENCY` | `2` | 浏览器任务并发上限（共享一个 Chromium 的信号量） |
 | `BROWSER_IDLE_TTL` | `600` | 空闲多少秒后回收 Chromium 实例 |
 | `BROWSER_CHANNEL` | `chromium` | Playwright channel；失败自动回退到默认通道 |
@@ -139,7 +142,7 @@ PANEL_PASSWORD=your-password PORT=$PORT npm start
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `mode` | `http` | `http` / `browser` |
+| `mode` | `http` | `http` / `browser` / `ssh` |
 | `browser_wait_until` | `domcontentloaded` | `commit` / `domcontentloaded` / `load` / `networkidle` |
 | `browser_wait_selector` | 空 | 等待出现的 CSS 选择器 |
 | `browser_assert` | 空 | 成功断言：CSS 选择器 / `text:包含文本` / `js:表达式` |
@@ -223,7 +226,7 @@ Client Hints 会被置空（Chromium 无法真正删除该头），`navigator.us
 ## 验证
 
 ```bash
-npm run build && npm test     # 61 项纯逻辑单测（cron / 时区 / 随机加时 / UA / 请求头 / 浏览器身份自洽 / 挑战页判定 / SSH 校验、认证解析与随机前缀）
+npm run build && npm test     # 68 项纯逻辑单测（cron / 时区 / 随机加时 / UA / 请求头 / 浏览器身份自洽 / 挑战页判定 / SSH 校验、认证解析与随机前缀）
 ```
 
 端到端手动验证：创建 HTTP 任务 → 立即执行 → 查看日志；创建浏览器任务 → 确认 `navigator.webdriver` 被删除、Cookie 跨两次执行保留；把 `next_run_at` 改到过去触发定时链路；无 Chromium 环境确认降级路径。
@@ -241,5 +244,6 @@ npm run build && npm test     # 61 项纯逻辑单测（cron / 时区 / 随机�
 
 - **不解决 CAPTCHA / Turnstile**。遇到 Cloudflare 挑战页如实判失败并在日志标记 `挑战页`，不伪造通过。浏览器仿真只是让请求表现得像真实浏览器，用于站点保活与公开 healthcheck，不应被用于规避站点防护或违反服务条款的场景。
 - `storageState` 只持久化 Cookie / localStorage / IndexedDB 的 origin 数据，不等同于完整 Chrome profile（无 Service Worker 注册、无 HTTP 缓存）。
-- 本版不再支持 Cloudflare Workers / D1；Cloudflare 免费托管的纯 HTTP 方案属于已冻结的旧版，未随本仓库发布。
+- Cloudflare Worker 版在 `worker/`、Python 免费托管版在 `freehost/`，均为纯 HTTP；三版安全边界一致：能登录面板即可请求内网地址（metadata/link-local 默认拦截），公网部署必须设 `PANEL_PASSWORD`。
+- 升级注意：保存任务时会清空与 mode 不适用的字段（如 ssh 任务的 headers、http 任务的 ssh 密码），旧导出/Gist 数据首次同步可能判为本地变更，手动上传一次重建基线即可。
 - 旧 Python 版 SQLite 数据可先用其 `/api/export` 导出 JSON，再用本版「导入备份」迁移。

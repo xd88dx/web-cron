@@ -34,7 +34,12 @@ export async function doHttp(task: Task): Promise<ExecResult> {
   const method = (task.method || "GET").toUpperCase();
   const ua = pickUa(task.id, task.browser_ua);   // 同一任务固定 UA
   const headers = browserHeaders(method, ua);
-  Object.assign(headers, parseHeaders(task.headers)); // 用户自定义头优先
+  try {
+    Object.assign(headers, parseHeaders(task.headers)); // 用户自定义头优先
+  } catch (e: any) {
+    r.error = String(e?.message || e);
+    return r;
+  }
 
   let body: string | undefined;
   if (method !== "GET" && method !== "HEAD" && task.body) {
@@ -55,8 +60,10 @@ export async function doHttp(task: Task): Promise<ExecResult> {
     });
     r.status_code = resp.status;
     r.final_url = resp.url || task.url;
-    // 流式限量读取：只保留前 256KB 即取消，防大响应/解压炸弹把进程 OOM
-    // （snippet 只需 2000 字，标题与挑战判定 256KB 足够）
+    // 流式限量读取：snippet 只需 2000 字、标题/挑战判定在头部，
+    // 读满约 8KB 即 cancel 停读——慢速大响应不再把 timeout 窗口耗在
+    // 无用数据上，解压炸弹单 chunk 也先按字节预算截断再 decode。
+    const READ_BUDGET = 8192;
     let text = "";
     if (resp.body) {
       const reader = resp.body.getReader();
@@ -65,9 +72,11 @@ export async function doHttp(task: Task): Promise<ExecResult> {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        total += value.byteLength;
-        text += decoder.decode(value, { stream: true });
-        if (total >= 262144) {
+        const room = READ_BUDGET - total;
+        const chunk = value.byteLength > room ? value.subarray(0, room) : value;
+        total += chunk.byteLength;
+        text += decoder.decode(chunk, { stream: true });
+        if (total >= READ_BUDGET) {
           await reader.cancel().catch(() => undefined);
           break;
         }

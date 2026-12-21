@@ -1,7 +1,11 @@
-// store.ts —— JSON 原子文件存储（零原生依赖，Docker 与免费托管同构）
-// 单进程 + 串行写队列：所有修改经 mutate() 排队，写临时文件 -> fsync -> rename。
-// 规模约 10 任务 × 200 条历史，JSON 完全够用；也避免 better-sqlite3 在廉价托管上编译失败。
+// store.ts —— SQLite 增量存储（Node 内置 node:sqlite，零原生依赖）
+// 内存保留全量快照供读路径使用；每次 mutate 只把 diff（变更的任务行、
+// 新增/删除的历史行、密钥、meta）以一个事务写入 WAL 数据库。
+// 旧实现每次变更全量 JSON.stringify+重写整个 store.json：300 任务×200 历史
+// 时文件 44MB、单次新建任务 296ms 且同步阻塞事件循环；增量写后与总量无关。
+// 旧 store.json 首次启动自动迁移，迁移后改名为 .migrated.bak 保留。
 import fs from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import fsSync from "node:fs";
 import path from "node:path";
 import { computeNextRun } from "./cron.js";
@@ -10,6 +14,7 @@ import type { TaskFields } from "./validate.js";
 
 const DATA_DIR = path.resolve(process.env.DATA_DIR || "data");
 const FILE = path.join(DATA_DIR, "store.json");
+const DB_FILE = path.join(DATA_DIR, "store.db");
 const TZ = process.env.APP_TIMEZONE || "Asia/Shanghai";
 export const HISTORY_KEEP = 200;
 
@@ -101,10 +106,55 @@ function normalizeHistory(h: any): HistoryEntry {
 let data: StoreData = empty();
 let queue: Promise<unknown> = Promise.resolve();
 
+let db: DatabaseSync | null = null;
+
+function openDb(): DatabaseSync {
+  if (db) return db;
+  db = new DatabaseSync(DB_FILE);
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL,
+      run_at INTEGER NOT NULL, ok INTEGER NOT NULL, json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id);
+    CREATE INDEX IF NOT EXISTS idx_history_time ON history(run_at, ok);
+    CREATE TABLE IF NOT EXISTS ssh_keys(id INTEGER PRIMARY KEY, json TEXT NOT NULL);`);
+  try { fsSync.chmodSync(DB_FILE, 0o600); } catch { /* 忽略 */ }
+  return db;
+}
+
+function loadFromDb(): StoreData | null {
+  const d = openDb();
+  const meta = new Map<string, string>(
+    (d.prepare("SELECT k, v FROM meta").all() as any[]).map((r) => [r.k, r.v]));
+  if (!meta.has("seqTask")) return null;
+  const tasks = (d.prepare("SELECT json FROM tasks ORDER BY id").all() as any[])
+    .map((r) => normalizeTask(JSON.parse(r.json)));
+  const history = (d.prepare("SELECT json FROM history ORDER BY id").all() as any[])
+    .map((r) => normalizeHistory(JSON.parse(r.json)));
+  const sshKeys = (d.prepare("SELECT json FROM ssh_keys ORDER BY id").all() as any[])
+    .map((r) => normalizeSshKey(JSON.parse(r.json)));
+  return {
+    version: 1,
+    seqTask: Number(meta.get("seqTask")) || 0,
+    seqHistory: Number(meta.get("seqHistory")) || 0,
+    seqKey: Number(meta.get("seqKey")) || 0,
+    tasks, history, sshKeys,
+    gist: normalizeGist(JSON.parse(meta.get("gist") || "null")),
+  };
+}
+
 export function initStore(): void {
-  fsSync.mkdirSync(DATA_DIR, { recursive: true });
-  fsSync.mkdirSync(path.join(DATA_DIR, "profiles"), { recursive: true });
-  fsSync.mkdirSync(path.join(DATA_DIR, "screenshots"), { recursive: true });
+  fsSync.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  fsSync.mkdirSync(path.join(DATA_DIR, "profiles"), { recursive: true, mode: 0o700 });
+  fsSync.mkdirSync(path.join(DATA_DIR, "screenshots"), { recursive: true, mode: 0o700 });
+  try { fsSync.chmodSync(DATA_DIR, 0o700); } catch { /* 忽略 */ }
+  const fromDb = loadFromDb();
+  if (fromDb) {
+    data = fromDb;
+    console.log(`[store] ${DB_FILE} · ${data.tasks.length} 个任务 / ${data.history.length} 条历史`);
+    return;
+  }
   if (fsSync.existsSync(FILE)) {
     try {
       const raw = JSON.parse(fsSync.readFileSync(FILE, "utf8"));
@@ -155,28 +205,66 @@ export function initStore(): void {
     }
   }
   try { fsSync.unlinkSync(FILE + ".tmp"); } catch { /* 无残留 */ }
-  console.log(`[store] ${FILE} · ${data.tasks.length} 个任务 / ${data.history.length} 条历史`);
+  // 首次启动（或从旧 JSON 迁移）：全量写入 SQLite，旧文件改名保留
+  persistSync(empty(), data);
+  try { openDb().exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* 忽略 */ }
+  if (fsSync.existsSync(FILE)) {
+    try {
+      fsSync.chmodSync(FILE, 0o600);
+      fsSync.renameSync(FILE, FILE + ".migrated.bak");
+    } catch { /* 忽略 */ }
+  }
+  console.log(`[store] ${DB_FILE} · ${data.tasks.length} 个任务 / ${data.history.length} 条历史`);
 }
 
 export function read(): StoreData {
   return data;
 }
 
-async function persist(draft: StoreData): Promise<void> {
-  const tmp = FILE + ".tmp";
-  const fh = await fs.open(tmp, "w");
+function persistSync(prev: StoreData, draft: StoreData): void {
+  const d = openDb();
+  d.exec("BEGIN");
   try {
-    await fh.writeFile(JSON.stringify(draft), "utf8");
-    await fh.sync();
-  } finally {
-    await fh.close();
+    const diffRows = (table: string, before: Array<{ id: number }>, after: Array<{ id: number }>) => {
+      const beforeMap = new Map(before.map((r) => [r.id, r]));
+      const afterIds = new Set(after.map((r) => r.id));
+      const del = d.prepare(`DELETE FROM ${table} WHERE id=?`);
+      for (const r of before) if (!afterIds.has(r.id)) del.run(r.id);
+      return beforeMap;
+    };
+    const prevTasks = diffRows("tasks", prev.tasks, draft.tasks);
+    const upTask = d.prepare("INSERT INTO tasks(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json");
+    for (const t of draft.tasks) {
+      const old = prevTasks.get(t.id);
+      if (!old || JSON.stringify(old) !== JSON.stringify(t)) upTask.run(t.id, JSON.stringify(t));
+    }
+    const prevKeys = diffRows("ssh_keys", prev.sshKeys, draft.sshKeys);
+    const upKey = d.prepare("INSERT INTO ssh_keys(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json");
+    for (const k of draft.sshKeys) {
+      const old = prevKeys.get(k.id);
+      if (!old || JSON.stringify(old) !== JSON.stringify(k)) upKey.run(k.id, JSON.stringify(k));
+    }
+    // history 条目不可变：只插入新 id、删除消失 id
+    const delHist = d.prepare("DELETE FROM history WHERE id=?");
+    const insHist = d.prepare("INSERT OR IGNORE INTO history(id,task_id,run_at,ok,json) VALUES(?,?,?,?,?)");
+    let i = 0, j = 0;
+    while (i < prev.history.length || j < draft.history.length) {
+      const a = prev.history[i], b = draft.history[j];
+      if (b === undefined || (a !== undefined && a.id < b.id)) { delHist.run(a.id); i++; }
+      else if (a === undefined || b.id < a.id) {
+        insHist.run(b.id, b.task_id, b.run_at, b.ok, JSON.stringify(b)); j++;
+      } else { i++; j++; }
+    }
+    const setMeta = d.prepare("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v");
+    setMeta.run("seqTask", String(draft.seqTask));
+    setMeta.run("seqHistory", String(draft.seqHistory));
+    setMeta.run("seqKey", String(draft.seqKey));
+    setMeta.run("gist", JSON.stringify(draft.gist));
+    d.exec("COMMIT");
+  } catch (e) {
+    try { d.exec("ROLLBACK"); } catch { /* 忽略 */ }
+    throw e;
   }
-  await fs.rename(tmp, FILE);
-  // rename 后 fsync 目录，断电时目录项才保证落盘
-  try {
-    const dh = await fs.open(DATA_DIR, "r");
-    try { await dh.sync(); } finally { await dh.close(); }
-  } catch { /* 某些文件系统不支持，忽略 */ }
 }
 
 // 关机时等写队列排空，避免已确认的修改丢在半路
@@ -200,7 +288,7 @@ export function mutate<T>(fn: (d: StoreData) => T | Promise<T>): Promise<T> {
     };
     try {
       const r = await fn(draft);
-      await persist(draft); // 先落盘成功再切换内存，读请求不会看到未持久化数据
+      persistSync(snapshot, draft); // 增量事务落盘成功再切换内存
       data = draft;
       return r;
     } catch (e) {

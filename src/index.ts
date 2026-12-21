@@ -1,12 +1,13 @@
 // index.ts —— web-cron Node 主线入口（Fastify）
 // 单进程：HTTP 服务 + 内嵌调度器 + 可选 Playwright Chromium。
-// 监听 0.0.0.0:$PORT，PORT 由托管平台注入。
+// 监听 $HOST:$PORT（PORT 由托管平台注入）；未设 PANEL_PASSWORD 且未显式
+// 设 HOST 时默认只绑 127.0.0.1——面板等价远程执行，裸奔公网不可接受。
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import Fastify from "fastify";
-import { computeNextRun, fmtTs } from "./cron.js";
+import { computeNextRun } from "./cron.js";
 import { validateTask, type TaskFields } from "./validate.js";
 import { browserState, detectBrowser, shutdownBrowser } from "./browser.js";
 import {
@@ -21,7 +22,8 @@ import { HTML } from "./ui.js";
 import type { Task, StoreData } from "./types.js";
 
 const PORT = parseInt(process.env.PORT || "8080", 10);
-const HOST = process.env.HOST || "0.0.0.0";
+const PASSWORD = process.env.PANEL_PASSWORD || "";
+const HOST = process.env.HOST || (PASSWORD ? "0.0.0.0" : "127.0.0.1");
 const TZ = (() => {
   const tz = process.env.APP_TIMEZONE || "Asia/Shanghai";
   try {
@@ -32,9 +34,14 @@ const TZ = (() => {
     return "Asia/Shanghai";
   }
 })();
-const PASSWORD = process.env.PANEL_PASSWORD || "";
-
 const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
+// 空 body + Content-Type: application/json 不报错（logout/run 等无 body POST）
+app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
+  const text = String(body || "").trim();
+  if (!text) return done(null, {});
+  try { done(null, JSON.parse(text)); }
+  catch (e: any) { e.statusCode = 400; done(e, undefined); }
+});
 app.setErrorHandler((err: any, _req, reply) => {
   const status = Number(err?.statusCode) || 500;
   reply.code(status)
@@ -88,19 +95,81 @@ function json(reply: any, data: unknown, status = 200) {
 }
 const fail = (reply: any, msg: string, status = 400) => json(reply, { error: msg }, status);
 
+// ------------------------------------------------------------------ 认证
+// 会话 cookie：HMAC-SHA256 签名（密钥由 PANEL_PASSWORD 派生，改密码即全失效），
+// HttpOnly + SameSite=Lax，7 天过期；x-forwarded-proto=https 时加 Secure。
+// 密码不再进 localStorage。x-auth 头保留兼容脚本调用，恒定时间比较。
+// 所有认证失败（登录 + x-auth）统一按 IP 限流：旧实现只限 /api/login，
+// 攻击者绕过登录端点对任意 /api/* 无限爆破 x-auth。
+const SESSION_COOKIE = "cw_session";
+const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+const authFails = new Map<string, { n: number; until: number }>();
+
+function sessionKey(): Buffer {
+  return createHash("sha256").update("web-cron-session:" + PASSWORD).digest();
+}
+function makeSession(): string {
+  const exp = Date.now() + SESSION_TTL_MS;
+  const sig = createHmac("sha256", sessionKey()).update(String(exp)).digest("base64url");
+  return exp + "." + sig;
+}
+function validSession(req: any): boolean {
+  const cookie = String(req.headers.cookie || "");
+  const m = cookie.match(new RegExp("(?:^|;\\s*)" + SESSION_COOKIE + "=([^;]+)"));
+  if (!m) return false;
+  const [expStr, sig] = decodeURIComponent(m[1]).split(".");
+  const exp = Number(expStr);
+  if (!exp || exp < Date.now() || !sig) return false;
+  const expect = createHmac("sha256", sessionKey()).update(String(exp)).digest("base64url");
+  const a = Buffer.from(sig), b = Buffer.from(expect);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+function passwordMatches(given: unknown): boolean {
+  const a = createHash("sha256").update(String(given ?? "")).digest();
+  const b = createHash("sha256").update(PASSWORD).digest();
+  return timingSafeEqual(a, b);
+}
+function authRateLimited(ip: string): boolean {
+  const rec = authFails.get(ip);
+  return Boolean(rec && rec.until > Date.now() && rec.n >= 10);
+}
+function recordAuthFail(ip: string): void {
+  const rec = authFails.get(ip);
+  const cur = rec && rec.until > Date.now() ? rec : { n: 0, until: Date.now() + 300000 };
+  cur.n += 1;
+  if (authFails.size > 1000) {
+    // 只清过期条目，不整表清（整表清可被刷重置限流计数）
+    const now = Date.now();
+    for (const [k, v] of authFails) if (v.until <= now) authFails.delete(k);
+  }
+  authFails.set(ip, cur);
+}
+function sessionCookieHeader(req: any, value: string, maxAgeSec: number): string {
+  const secure = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https";
+  return SESSION_COOKIE + "=" + encodeURIComponent(value) +
+    "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + maxAgeSec + (secure ? "; Secure" : "");
+}
+
 app.addHook("onRequest", async (req, reply) => {
-  // 面板与 API 同源，不需要 CORS；旧实现 ACAO:* 让任意网站都能跨源调用，
-  // 未设密码时等于把面板交给全网。安全头防点击劫持与 MIME 嗅探。
   reply.header("x-content-type-options", "nosniff");
   reply.header("x-frame-options", "DENY");
   reply.header("referrer-policy", "no-referrer");
   if (req.method === "OPTIONS") { reply.code(204).send(); return; }
   const p = (req.url || "").split("?")[0];
-  if (PASSWORD && p.startsWith("/api/") && p !== "/api/login") {
-    if (req.headers["x-auth"] !== PASSWORD) {
-      reply.code(401).header("content-type", "application/json; charset=utf-8")
-        .send(JSON.stringify({ error: "unauthorized" }));
+  if (PASSWORD && p.startsWith("/api/") && p !== "/api/login" && p !== "/api/logout") {
+    if (validSession(req)) return;
+    const ip = req.ip || "unknown";
+    if (authRateLimited(ip)) {
+      reply.code(429).header("content-type", "application/json; charset=utf-8")
+        .send(JSON.stringify({ error: "认证失败次数过多，请 5 分钟后再试" }));
+      return;
     }
+    if (passwordMatches(req.headers["x-auth"])) return;
+    // 只统计「带了错误凭据」的失败；无凭据的未登录探测回 401 不计数，
+    // 否则正常打开面板的未登录请求会把自己限流掉。
+    if (req.headers["x-auth"] !== undefined) recordAuthFail(ip);
+    reply.code(401).header("content-type", "application/json; charset=utf-8")
+      .send(JSON.stringify({ error: "unauthorized" }));
   }
 });
 
@@ -119,57 +188,72 @@ app.get("/", async (req, reply) => {
   return reply.send(HTML_BUF);
 });
 
-// 登录失败限流：同一 IP 5 分钟内失败 10 次后拒绝，防在线爆破
-const loginFails = new Map<string, { n: number; until: number }>();
 app.post("/api/login", async (req, reply) => {
   const ip = req.ip || "unknown";
-  const rec = loginFails.get(ip);
-  if (rec && rec.until > Date.now() && rec.n >= 10) {
+  if (!PASSWORD) return json(reply, { ok: true });
+  if (authRateLimited(ip)) {
     return fail(reply, "登录失败次数过多，请 5 分钟后再试", 429);
   }
   const d = (req.body || {}) as any;
-  const given = createHash("sha256").update(String(d.password || "")).digest();
-  const expect = createHash("sha256").update(PASSWORD).digest();
-  if (timingSafeEqual(given, expect)) {
-    loginFails.delete(ip);
+  if (passwordMatches(d.password)) {
+    authFails.delete(ip);
+    reply.header("set-cookie", sessionCookieHeader(req, makeSession(), SESSION_TTL_MS / 1000));
     return json(reply, { ok: true });
   }
-  const cur = rec && rec.until > Date.now() ? rec : { n: 0, until: Date.now() + 300000 };
-  cur.n += 1;
-  if (loginFails.size > 1000) loginFails.clear();
-  loginFails.set(ip, cur);
+  recordAuthFail(ip);
   return fail(reply, "密码错误", 401);
 });
 
+app.post("/api/logout", async (req, reply) => {
+  reply.header("set-cookie", sessionCookieHeader(req, "", 0));
+  return json(reply, { ok: true });
+});
+
 // --------------------------------------------------------------------------- 任务 API
+
+// 列表只回展示字段：旧实现每 15 秒把完整 task（含 headers/body/ssh_password
+// 等凭据）发给浏览器，任一 XSS/扩展即可窃取全部凭据，体积也随字段膨胀。
+// 编辑时按 id 单查详情。
+const LIST_FIELDS = [
+  "id", "name", "group", "url", "method", "mode",
+  "ssh_user", "ssh_host", "ssh_port", "ssh_command",
+  "schedule_type", "interval_minutes", "cron_expr", "jitter_minutes",
+  "retries", "enabled", "next_run_at", "last_run_at", "last_ok",
+  "last_status_code", "last_duration_ms", "last_error", "last_challenge",
+  "sort_order",
+] as const;
 
 app.get("/api/tasks", async (_req, reply) => {
   const d = read();
   const bs = browserState();
   const list = [...d.tasks].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || a.id - b.id);
   return json(reply, {
-    tasks: list.map((t) => ({
-      ...t,
-      next_run_at_str: t.enabled ? fmtTs(t.next_run_at, TZ) : null,
-      last_run_at_str: fmtTs(t.last_run_at, TZ),
-      running: isRunning(t.id) ? 1 : 0,
-    })),
+    tasks: list.map((t) => {
+      const o: Record<string, unknown> = { running: isRunning(t.id) ? 1 : 0 };
+      for (const k of LIST_FIELDS) o[k] = t[k];
+      return o;
+    }),
     stats: stats(),
     auth_required: Boolean(PASSWORD),
     timezone: TZ,
     browser_available: bs.capable,
     browser_running: bs.running,
     browser_reason: bs.reason,
-    browser_concurrency: parseInt(process.env.BROWSER_MAX_CONCURRENCY || "2", 10),
   });
 });
 
+app.get("/api/tasks/:id", async (req, reply) => {
+  const t = getTask(Number((req.params as any).id));
+  if (!t) return fail(reply, "任务不存在", 404);
+  return json(reply, { task: t });
+});
+
 app.post("/api/tasks", async (req, reply) => {
-  if (read().tasks.length >= 1000) return fail(reply, "任务数量已达上限（1000）");
   let f: TaskFields;
   try { f = validateTask(req.body); } catch (e: any) { return fail(reply, e.message); }
   const now = Date.now();
   const t = await mutate((d: StoreData) => {
+    if (d.tasks.length >= 1000) return null; // 上限在写锁内检查，并发创建不越界
     d.seqTask += 1;
     const task = makeTask(d.seqTask, f, now);
     // 新任务排在列表末尾
@@ -177,6 +261,7 @@ app.post("/api/tasks", async (req, reply) => {
     d.tasks.push(task);
     return task;
   });
+  if (!t) return fail(reply, "任务数量已达上限（1000）");
   scheduleMutationSync();
   return json(reply, { ok: true, id: t.id, next_run_at: t.next_run_at });
 });
@@ -184,8 +269,9 @@ app.post("/api/tasks", async (req, reply) => {
 // 拖拽排序持久化：ids 必须恰好是全部任务 id 的一个排列，按数组顺序写入 sort_order
 app.post("/api/tasks/reorder", async (req, reply) => {
   const ids: unknown = (req.body as any)?.ids;
-  if (!Array.isArray(ids) || ids.length === 0 || ids.some((x) => !Number.isInteger(x))) {
-    return fail(reply, "ids 必须是非空的任务 id 数组");
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 1000 ||
+      ids.some((x) => !Number.isInteger(x))) {
+    return fail(reply, "ids 必须是非空的任务 id 数组（最多 1000）");
   }
   const r = await mutate((d) => {
     const want = ids as number[];
@@ -194,12 +280,8 @@ app.post("/api/tasks/reorder", async (req, reply) => {
         want.some((id) => !byId.has(id))) {
       return null;
     }
-    const now = Date.now();
-    want.forEach((id, i) => {
-      const t = byId.get(id)!;
-      t.sort_order = i + 1;
-      t.updated_at = now;
-    });
+    // 排序不触碰 updated_at：它参与执行完成写回的并发守卫语义
+    want.forEach((id, i) => { byId.get(id)!.sort_order = i + 1; });
     return true;
   });
   if (r === null) return fail(reply, "ids 必须恰好包含全部任务 id");
@@ -212,8 +294,9 @@ app.post("/api/tasks/reorder", async (req, reply) => {
 app.post("/api/tasks/batch-group", async (req, reply) => {
   const d = (req.body || {}) as any;
   const ids: unknown = d.ids;
-  if (!Array.isArray(ids) || ids.length === 0 || ids.some((x) => !Number.isInteger(x))) {
-    return fail(reply, "ids 必须是非空的任务 id 数组");
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 1000 ||
+      ids.some((x) => !Number.isInteger(x))) {
+    return fail(reply, "ids 必须是非空的任务 id 数组（最多 1000）");
   }
   const group = String(d.group ?? "").trim().slice(0, 50);
   let updated = 0;
@@ -246,18 +329,17 @@ app.put("/api/tasks/:id", async (req, reply) => {
 
 app.delete("/api/tasks/:id", async (req, reply) => {
   const id = Number((req.params as any).id);
-  // 先收集该任务的截图文件名，删完记录再删文件（含浏览器 profile）
-  const shotNames = read().history
-    .filter((h) => h.task_id === id && h.screenshot)
-    .map((h) => h.screenshot);
-  const ok = await mutate((d) => {
+  // 截图名与删除在同一 mutate 内收集：旧实现锁外收集，执行完成恰在
+  // 收集后插入 history 时截图名漏收，文件成孤儿。
+  const shotNames = await mutate((d) => {
     const i = d.tasks.findIndex((x) => x.id === id);
-    if (i < 0) return false;
+    if (i < 0) return null;
+    const shots = d.history.filter((h) => h.task_id === id && h.screenshot).map((h) => h.screenshot);
     d.tasks.splice(i, 1);
     d.history = d.history.filter((h) => h.task_id !== id);
-    return true;
+    return shots;
   });
-  if (!ok) return fail(reply, "任务不存在", 404);
+  if (shotNames === null) return fail(reply, "任务不存在", 404);
   await removeTaskArtifacts(id, shotNames);
   scheduleMutationSync();
   return json(reply, { ok: true });
@@ -281,8 +363,15 @@ app.post("/api/tasks/:id/run", async (req, reply) => {
   const id = Number((req.params as any).id);
   if (!getTask(id)) return fail(reply, "任务不存在", 404);
   if (isRunning(id)) return fail(reply, "任务正在执行中，请稍后再试", 409);
-  const res = await executeTask(id);
-  if (!res) return fail(reply, "任务正在执行中，请稍后再试", 409);
+  let res;
+  try { res = await executeTask(id); }
+  catch (e: any) { return fail(reply, String(e?.message || e), 503); }
+  if (!res) {
+    // 检查后被删返回 404，与正在执行 409 区分
+    return getTask(id)
+      ? fail(reply, "任务正在执行中，请稍后再试", 409)
+      : fail(reply, "任务不存在", 404);
+  }
   return json(reply, { result: res });
 });
 
@@ -299,10 +388,9 @@ app.get("/api/tasks/:id/history", async (req, reply) => {
 app.delete("/api/tasks/:id/history", async (req, reply) => {
   const id = Number((req.params as any).id);
   if (!getTask(id)) return fail(reply, "任务不存在", 404);
-  const shotNames = read().history
-    .filter((h) => h.task_id === id && h.screenshot)
-    .map((h) => h.screenshot);
+  let shotNames: string[] = [];
   const cleared = await mutate((d) => {
+    shotNames = d.history.filter((h) => h.task_id === id && h.screenshot).map((h) => h.screenshot);
     const before = d.history.length;
     d.history = d.history.filter((h) => h.task_id !== id);
     const t = d.tasks.find((x) => x.id === id);
@@ -346,16 +434,21 @@ app.post("/api/sshkeys", async (req, reply) => {
   const private_key = String(d.private_key || "").replace(/\r\n/g, "\n");
   const passphrase = String(d.passphrase || "");
   if (!name) return fail(reply, "密钥名称不能为空");
+  if (name.length > 100) return fail(reply, "密钥名称过长（最多 100 字）");
+  if (private_key.length > 65536) return fail(reply, "私钥过长（最多 64KB）");
+  if (passphrase.length > 256) return fail(reply, "私钥口令过长（最多 256 字）");
   if (!private_key.includes("PRIVATE KEY")) {
     return fail(reply, "私钥内容无效（应包含 -----BEGIN ... PRIVATE KEY-----）");
   }
   const key = await mutate((db: StoreData) => {
+    if (db.sshKeys.length >= 50) return "full" as const;
     if (db.sshKeys.some((k) => k.name === name)) return null;
     db.seqKey += 1;
     const k = { id: db.seqKey, name, private_key, passphrase, created_at: Date.now() };
     db.sshKeys.push(k);
     return k;
   });
+  if (key === "full") return fail(reply, "密钥数量已达上限（50）");
   if (!key) return fail(reply, "同名密钥已存在", 409);
   scheduleMutationSync();
   return json(reply, { ok: true, id: key.id });
@@ -396,12 +489,11 @@ app.get("/api/gist", async (_req, reply) => {
 
 app.put("/api/gist", async (req, reply) => {
   const d = (req.body || {}) as any;
-  const g = read().gist;
   await mutate((st) => {
     const newToken = String(d.token ?? "").trim();
     if (newToken) st.gist.token = newToken; // 留空 = 不修改已保存的 Token
-    const newGistId = String(d.gist_id ?? g.gist_id).trim();
-    if (newGistId !== g.gist_id) st.gist.baseline_hash = ""; // 换 Gist 重置同步基线
+    const newGistId = String(d.gist_id ?? st.gist.gist_id).trim();
+    if (newGistId !== st.gist.gist_id) st.gist.baseline_hash = ""; // 换 Gist 重置基线（锁内读旧值）
     st.gist.gist_id = newGistId;
     if (d.auto !== undefined) st.gist.auto = d.auto ? 1 : 0;
     if (d.interval_min !== undefined) {
@@ -443,6 +535,7 @@ app.post("/api/import", { bodyLimit: 10 * 1024 * 1024 }, async (req, reply) => {
     // 按名称+URL 去重：同一备份重复导入不再翻倍、双份调度
     const seen = new Set(store.tasks.map((t) => t.name + "\n" + t.url));
     for (const raw of tasks) {
+      if (store.tasks.length >= 1000) { skipped++; continue; } // 导入后总数不超上限
       let f: TaskFields;
       try { f = validateTask(raw); } catch { skipped++; continue; }
       const key = f.name + "\n" + f.url;
@@ -481,7 +574,11 @@ async function main() {
   sweepOrphanArtifacts().catch(() => undefined);
   await app.listen({ port: PORT, host: HOST });
   console.log(`[http] web-cron 已启动 http://${HOST}:${PORT} · 时区 ${TZ}`);
-  if (!PASSWORD) console.warn("[http] ⚠️ 未设置 PANEL_PASSWORD，管理面板对公网裸露，请务必设置");
+  if (!PASSWORD) {
+    console.warn(HOST === "127.0.0.1"
+      ? "[http] ⚠️ 未设置 PANEL_PASSWORD，仅绑定 127.0.0.1；公网访问请设置密码"
+      : "[http] ⚠️⚠️ 未设置 PANEL_PASSWORD 且绑定 " + HOST + "，管理面板对公网裸露（等价远程执行），请立即设置密码");
+  }
   startScheduler();
   startAutoSync();
   // 浏览器探测放到后台，不阻塞 Web 服务；失败即自动降级为纯 HTTP

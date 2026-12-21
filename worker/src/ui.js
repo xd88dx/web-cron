@@ -161,15 +161,12 @@ tr:hover td{background:var(--hover)}
 .tname{font-size:14px}
 .badge{padding:3px 11px;border:1px solid transparent}
 .badge.on,.badge.ok{border-color:#bbf7d0}
-.badge.fail,.badge.challenge{border-color:#fecaca}
-.badge.http{border-color:#bfdbfe}
-.badge.browser{border-color:#ddd6fe}
+.badge.fail{border-color:#fecaca}
 .filterbar{padding:12px 16px;background:var(--head-bg)}
 .filterbar select,.filterbar .ftext,.combo-box,.combo-pop,.combo-add,.frow input,.frow select,.frow textarea{
   background:var(--field);border-radius:10px}
 .combo-pop{border-radius:12px}
 .combo-item:hover{background:var(--hover)}
-.fieldset{background:var(--hover);border-radius:12px}
 .overlay{background:rgba(15,23,42,.5);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .overlay.show .modal{animation:modalIn .22s cubic-bezier(.21,1.02,.55,1.1)}
 @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
@@ -197,10 +194,7 @@ tr:hover td{background:var(--hover)}
   header{background:rgba(17,24,39,.82);border-bottom-color:rgba(31,41,55,.8)}
   button:hover{background:#1e1b4b;border-color:#4338ca;color:#c7d2fe}
   button.icon:hover{background:#1e1b4b}
-  .badge.http{background:#172554;color:#93c5fd;border-color:#1e3a8a}
-  .badge.ssh{background:#022c22;color:#6ee7b7}
-  .badge.running{background:#172554;color:#93c5fd}
-  .banner{border-color:#92400e}
+    .badge.running{background:#172554;color:#93c5fd}
   ::-webkit-scrollbar-thumb{background:#334155;border:2px solid transparent;background-clip:content-box}
 }
 .hidden{display:none!important}
@@ -240,7 +234,7 @@ tr:hover td{background:var(--hover)}
         <th style="width:190px">上次执行</th><th style="width:160px">下次执行</th>
         <th style="width:210px;text-align:right">操作</th>
       </tr></thead>
-      <tbody id="taskBody"><tr class="skel"><td colspan="7"><div class="skel-bar"></div></td></tr><tr class="skel"><td colspan="7"><div class="skel-bar" style="width:72%"></div></td></tr><tr class="skel"><td colspan="7"><div class="skel-bar" style="width:55%"></div></td></tr></tbody>
+      <tbody id="taskBody"><tr class="skel"><td colspan="6"><div class="skel-bar"></div></td></tr><tr class="skel"><td colspan="6"><div class="skel-bar" style="width:72%"></div></td></tr><tr class="skel"><td colspan="6"><div class="skel-bar" style="width:55%"></div></td></tr></tbody>
     </table></div>
     <div class="empty hidden" id="emptyBox"><div class="big">📭</div>还没有任务，点击右上角「新建任务」添加第一个定时访问任务</div>
     <div class="empty hidden" id="noMatchBox"><div class="big">🔍</div>当前筛选条件下没有匹配的任务</div>
@@ -330,7 +324,7 @@ tr:hover td{background:var(--hover)}
 <script>
 let TASKS = [], TZ = 'UTC', editingId = null, authRequired = false;
 function $(id){ return document.getElementById(id); }
-function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 var fmtCache={};
 function fmt(ts){
   if(!ts) return '';
@@ -345,7 +339,8 @@ function fmt(ts){
   }
   catch(e){ return new Date(ts).toISOString(); }
 }
-function hdr(){ var h={'Content-Type':'application/json'}, p=localStorage.getItem('cw_pwd'); if(p) h['X-Auth']=p; return h; }
+function hdr(){ return {'Content-Type':'application/json'}; }
+try{ localStorage.removeItem('cw_pwd'); }catch(_){} // 旧版明文密码残留，认证已改 HttpOnly cookie
 function toast(msg){ var t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(t._h); t._h=setTimeout(function(){t.classList.remove('show');},2200); }
 
 // ---- 刷新与反馈优化 ----
@@ -372,20 +367,40 @@ function setBusy(btn,on){
 
 async function api(path, opts){
   opts = opts || {};
+  var timeoutMs = opts.timeoutMs === undefined ? 30000 : opts.timeoutMs;
+  delete opts.timeoutMs;
   opts.headers = Object.assign({}, hdr(), opts.headers || {});
-  var r = await fetch(path, opts);
-  if(r.status===401){ $('loginOverlay').classList.add('show'); throw new Error('unauthorized'); }
-  var d = await r.json().catch(function(){return {};});
-  if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
-  return d;
+  var ctrl = null, timer = null;
+  if(timeoutMs > 0 && typeof AbortController !== 'undefined'){
+    ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(function(){ ctrl.abort(); }, timeoutMs);
+  }
+  try{
+    var r = await fetch(path, opts);
+    if(r.status===401){ $('loginOverlay').classList.add('show'); throw new Error('unauthorized'); }
+    var d = await r.json().catch(function(){return {};});
+    if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
+    return d;
+  }catch(e){
+    if(e && e.name==='AbortError') throw new Error('请求超时，请稍后重试');
+    throw e;
+  }finally{
+    if(timer) clearTimeout(timer);
+  }
 }
 async function doLogin(){
+  var btn = document.querySelector('#loginOverlay .primary');
+  if(btn && btn.disabled) return;
+  if(btn) btn.disabled = true;
   try{
     var r = await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('loginPwd').value})});
-    if(!r.ok) throw new Error('bad');
-    localStorage.setItem('cw_pwd',$('loginPwd').value);
+    var d = await r.json().catch(function(){return {};});
+    if(!r.ok) throw new Error(d.error || '密码错误');
+    $('loginPwd').value='';
     $('loginOverlay').classList.remove('show'); $('loginErr').textContent=''; load();
-  }catch(e){ $('loginErr').textContent='密码错误'; }
+  }catch(e){ $('loginErr').textContent=e.message || '密码错误'; }
+  finally{ if(btn) btn.disabled = false; }
 }
 function schedText(t){ return t.schedule_type==='cron' ? 'cron: '+t.cron_expr : '每 '+t.interval_minutes+' 分钟'; }
 function distinctGroups(tasks){
@@ -647,9 +662,8 @@ async function saveReorder(ids){
   });
 })();
 function taskById(id){ return TASKS.find(function(t){return t.id===id;}) || {}; }
-function openEdit(id){
-  editingId=id; $('editErr').textContent=''; $('editTitle').textContent=id?'编辑任务':'新建任务';
-  var t=taskById(id);
+var editSeq = 0;
+function fillEditForm(t){
   $('fName').value=t.name||''; $('fGroup').value=t.group||''; refreshGroupCombo(); $('fUrl').value=t.url||''; $('fMethod').value=t.method||'GET';
   $('fTimeout').value=t.timeout_seconds==null?30:t.timeout_seconds;
   $('fRetries').value=t.retries==null?0:t.retries;
@@ -658,8 +672,22 @@ function openEdit(id){
   $('fJitter').value=t.jitter_minutes==null?0:t.jitter_minutes;
   $('fCron').value=t.cron_expr||''; $('fHeaders').value=t.headers||''; $('fBody').value=t.body||'';
   $('fStype').dispatchEvent(new Event('change'));
+}
+async function openEdit(id){
+  var seq = ++editSeq;
+  editingId=id; $('editErr').textContent=''; $('editTitle').textContent=id?'编辑任务':'新建任务';
+  fillEditForm(id ? taskById(id) : {}); // 先用列表数据占位，详情回来再补 headers/body
   $('editOverlay').classList.add('show');
   editSnapshot = formSnapshot();
+  if(!id) return;
+  try{
+    var r = await api('/api/tasks/'+id);
+    if(seq !== editSeq || editingId !== id) return; // 快速切换编辑对象时旧响应不串表单
+    fillEditForm(r.task || {});
+    editSnapshot = formSnapshot();
+  }catch(e){
+    if(seq === editSeq) $('editErr').textContent='加载任务详情失败: '+e.message;
+  }
 }
 // 编辑弹窗：有未保存改动时，点遮罩 / Esc / 取消 都先二次确认，避免误关丢输入。
 var editSnapshot = null;
@@ -778,7 +806,10 @@ document.addEventListener('click', function(e){
   }
 });
 $('btnNew').onclick=function(){openEdit(null);};
-$('btnLogout').onclick=function(){ localStorage.removeItem('cw_pwd'); location.reload(); };
+$('btnLogout').onclick=async function(){
+  try{ await fetch('/api/logout',{method:'POST'}); }catch(_){}
+  location.reload();
+};
 $('btnExport').onclick=doExport;
 $('btnImport').onclick=function(){ $('importFile').click(); };
 $('importFile').onchange=async function(ev){

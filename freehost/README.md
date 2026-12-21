@@ -12,17 +12,18 @@
 | 浏览器身份一致性、HTTP→浏览器自动升级、截图、挑战页检测 | 有 | 无 |
 | 拟真请求头（UA 池 / `sec-ch-ua` / `Sec-Fetch-*` / gzip 解压） | 有 | 有 |
 | 任务 CRUD、启停、立即执行、间隔 / cron、失败重试、历史、统计、导出导入、密码保护 | 有 | 有 |
-| 存储 | JSON 原子文件 | SQLite（`web-cron.db`） |
-| 认证 | `X-Auth` 请求头 | Flask session |
+| 存储 | SQLite（`store.db`） | SQLite（`web-cron.db`） |
+| 认证 | HttpOnly 会话 cookie | Flask session |
 | 调度 | 5 秒 tick | APScheduler 常驻进程 |
 
-> **前提说明**：三版是各自独立的实现，不是同一份代码按开关裁剪；「阉割」只在**功能范围**上成立。导出的 JSON 备份三版可互相导入（导入只校验 `tasks` 字段）。
+> **前提说明**：三版是各自独立的实现，不是同一份代码按开关裁剪；「阉割」只在**功能范围**上成立。导出的 JSON 备份三版可互相导入（导入逐条校验、去重、总数上限 1000；Node 版 ssh/browser 任务导入本版会被跳过，且本版推送 Gist 会抹掉其中的 ssh/browser 任务）。
 
 ## 功能
 
 - 任务管理：新增 / 编辑 / 删除 / 启动 / 暂停
-- 调度方式：固定间隔（每 N 分钟）或 5 段式 cron 表达式
-- 随机加时：每任务可设 0~N 分钟，每次触发前随机取值累加到固定触发时间（APScheduler 原生 `jitter`，间隔与 Cron 均生效）
+- 调度方式：固定间隔（每 N 分钟）或 5 段式 cron 表达式（标准语义：日与星期都受限取 OR；2 月 31 日等不存在组合保存时报错；任务上限 1000、字段限长、登录限流）
+- 随机加时：每任务可设 0~N 分钟，每次排期时随机取值叠加（间隔与 Cron 均生效）
+- 清空日志：日志弹窗内一键清空某任务全部历史；删除任务连带清理历史（外键级联）
 - 请求配置：GET/POST/PUT/DELETE/HEAD/PATCH、自定义请求头、请求体、超时、失败重试
 - 浏览器拟人化：每次请求从真实浏览器 UA 池随机选取，并附带完整浏览器请求头（Accept / Accept-Language / Accept-Encoding / Sec-Fetch-* / sec-ch-ua 等，版本号与 UA 保持一致），降低被目标站 WAF 识别为脚本的概率；自定义请求头可覆盖任意默认头
 - 立即执行：手动触发一次并返回结果
@@ -31,7 +32,8 @@
 - 数据备份：导出 / 导入 JSON
 - Gist 同步：把任务配置备份到 GitHub 私密 Gist / 从 Gist 恢复（Token 与 Gist ID 存 SQLite `settings` 表；只同步任务配置，不同步执行历史）。恢复为智能合并：名称+URL 相同的任务原位更新（沿用 id 与日志），其余新建，孤儿日志自动清理
 - Gist 自动同步：可选开启，任务变化后立即检查 + 每 60s 兜底（按配置间隔节流）；三方对比（本地 / Gist / 基线）决定自动推送、自动拉取或冲突跳过告警，多机轮换时不会把过时配置推上去覆盖新修改
-- 访问保护：设置 `PANEL_PASSWORD` 后需要密码登录（公网托管务必设置）
+- 访问保护：设置 `PANEL_PASSWORD` 后需要密码登录（公网托管务必设置；本地 `python app.py` 未设密码且未显式设 `HOST` 时只绑 127.0.0.1，Procfile/waitress 路径绑 0.0.0.0 必须设密码）
+- 执行并发有界（`MAX_CONCURRENT_TASKS` 默认 5）；云 metadata/link-local 目标默认拦截防 SSRF（`ALLOW_PRIVATE_TARGETS=1` 放行）；Gist Token 不回明文
 
 ## 本地运行
 
@@ -47,10 +49,10 @@ python app.py
 
 1. 上传本目录（或推送到 Git 仓库由平台拉取）
 2. 平台选择 Python / Web 应用类型，启动命令 `python app.py`（或直接识别 Procfile）
-3. 依赖自动安装 `requirements.txt`（flask、apscheduler）
+3. 依赖自动安装 `requirements.txt`（flask、apscheduler、waitress；Procfile 用 waitress 单进程多线程）
 4. 在环境变量中设置：
    - `PANEL_PASSWORD`：管理密码（**必须**，否则面板对外裸奔）
-   - `SECRET_KEY`：随机字符串（设置密码后建议配置，否则重启后需重新登录）
+   - `SECRET_KEY`：可选；不设时随机生成并持久化到数据库 settings，重启后登录不失效
    - `APP_TIMEZONE`（可选）：如 `Asia/Shanghai`，不设则用服务器时区（很多免费平台是 UTC，影响 cron 表达式的「几点执行」）
 5. 服务监听 `0.0.0.0:$PORT`，端口由平台自动注入
 
@@ -65,7 +67,7 @@ python app.py
    ```bash
    python app.py
    ```
-   进程必须前台常驻，`app.run(host="0.0.0.0", ...)` 已满足。**不要**用 `gunicorn -w N` 多 worker，否则调度器会起多份、任务重复执行。
+   进程必须前台常驻。**不要**多 worker/多副本，否则调度器会起多份、任务重复执行（单进程多线程即可）。
 5. **端口变量**：`app.py` 只读 `PORT` 环境变量（默认 `5000`）。翼龙面板分配的端口未必注入为 `PORT`（不同 egg 变量名不同，常见 `SERVER_PORT`）。请在面板「环境变量」页按实际 egg 补一条映射，例如 `PORT` = `{{SERVER_PORT}}`，或直接在启动命令里写 `PORT=<面板端口> python app.py`。
    > 变量名与插值语法由你所用 egg / 面板版本决定，请按面板实际配置核对，不要照抄。
 6. 环境变量：
@@ -73,7 +75,7 @@ python app.py
    | 名称 | 说明 |
    |---|---|
    | `PANEL_PASSWORD` | 管理密码，**公网部署务必设置** |
-   | `SECRET_KEY` | Flask session 密钥，随机字符串；不设则每次重启后需重新登录 |
+   | `SECRET_KEY` | Flask session 密钥；不设则随机生成并持久化，重启不失效 |
    | `APP_TIMEZONE` | 可选，如 `Asia/Shanghai`；不设用服务器时区（多为 UTC，影响 cron「几点执行」） |
    | `PORT` | 监听端口，见上一步 |
    | `WEB_CRON_USE_ENV_PROXY` | 可选，`1` 表示 HTTP 出站走系统代理环境变量；默认直连 |
@@ -88,13 +90,18 @@ python app.py
 - 调度器运行在 Web 进程内，需保证**单进程单 worker**（`python app.py` 即单进程多线程）。
 - 多数免费托管会休眠闲置应用，休眠期间定时任务不会执行；可用自保活任务缓解。
 - 默认 HTTP 请求**不走系统代理**；如需走代理，设置 `WEB_CRON_USE_ENV_PROXY=1`。
-- 数据库文件 `web-cron.db` 与 `__pycache__/` 已在 `.gitignore` 中忽略。
+- 数据库文件 `web-cron.db`（含 `-wal`/`-shm`）与 `__pycache__/` 已在 `.gitignore` 中忽略；库文件含 Gist Token 与任务凭据，不要提交到仓库。
 
 ## API 一览
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/tasks` | 任务列表 + 统计 |
+| GET | `/api/tasks` | 任务列表（展示字段，不含 headers/body）+ 统计 |
+| GET | `/api/tasks/<id>` | 任务完整详情（编辑用） |
+| POST | `/api/tasks/reorder` | 拖拽排序 |
+| POST | `/api/tasks/batch-group` | 批量改分组 |
+| DELETE | `/api/tasks/<id>/history` | 清空该任务日志 |
+| POST | `/api/login` / `/api/logout` | 登录 / 退出 |
 | POST | `/api/tasks` | 新建任务 |
 | PUT | `/api/tasks/<id>` | 编辑任务 |
 | DELETE | `/api/tasks/<id>` | 删除任务 |

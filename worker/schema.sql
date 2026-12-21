@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS history (
   snippet TEXT
 );
 
--- 应用级键值配置（当前存 Gist 同步的 token / gist_id，key=gist，值为 JSON 字符串）
+-- 应用级键值配置：Gist 同步字段分行存（gist_token / gist_id / gist_auto /
+-- gist_interval_min / gist_baseline_hash / gist_synced_at / gist_last_result /
+-- gist_last_check_at），另有 schema_version 与 sync_lock（同步租约锁）
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -51,4 +53,8 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_history_time ON history(run_at);
+-- 覆盖索引：24h 统计 COUNT+SUM(ok) 不回表
+CREATE INDEX IF NOT EXISTS idx_history_time ON history(run_at, ok);
+
+-- 注：不要手工写 schema_version；Worker 首次请求/调度时 ensureSchema 会
+-- 自行建表补列并写入版本号（本文件只是可选的预建脚本）。

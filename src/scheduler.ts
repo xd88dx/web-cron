@@ -9,15 +9,27 @@ import { browserState, executeBrowser } from "./browser.js";
 import { mutate, read, insertHistory, getTask, removeScreenshots, removeTaskArtifacts } from "./store.js";
 import type { Task, ExecResult } from "./types.js";
 
-const TZ = process.env.APP_TIMEZONE || "Asia/Shanghai";
+const TZ = (() => {
+  const tz = process.env.APP_TIMEZONE || "Asia/Shanghai";
+  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return tz; }
+  catch { return "Asia/Shanghai"; }
+})();
 const TICK_MS = 5000;
 const running = new Set<number>();
 // 全局执行并发上限：浏览器另有信号量，HTTP/SSH 到期扎堆时不无限开连接
 const MAX_CONCURRENT = Math.max(1, parseInt(process.env.MAX_CONCURRENT_TASKS || "10", 10) || 10);
 let activeExec = 0;
 const execWaiters: Array<() => void> = [];
+// 等待队列有界：旧实现无界排队，claim 后排队数小时、手动执行 409、
+// 关机强退且该期触发已被推进不补跑。超限时 tick 不 claim（保持到期，
+// 下一轮再派发）；手动执行超限直接报错而非无限挂连接。
+const MAX_QUEUE = 200;
+export function execQueueFull(): boolean {
+  return activeExec >= MAX_CONCURRENT && execWaiters.length >= MAX_QUEUE;
+}
 async function acquireExec(): Promise<void> {
   if (activeExec < MAX_CONCURRENT) { activeExec++; return; }
+  if (execWaiters.length >= MAX_QUEUE) throw new Error("执行队列已满，请稍后再试");
   await new Promise<void>((r) => execWaiters.push(r));
 }
 function releaseExec(): void {
@@ -155,9 +167,14 @@ export async function tick(): Promise<void> {
   );
   if (!hasDue) return;
 
+  // 只 claim 执行容量（并发 + 队列）能容纳的数量，其余保持到期状态
+  // 下一轮 tick 继续派发，不先推进 next_run_at 把触发吞掉。
+  const capacity = Math.max(0, MAX_CONCURRENT + MAX_QUEUE - activeExec - execWaiters.length);
+  if (capacity === 0) return;
   const due = await mutate((d) => {
     const out: Task[] = [];
     for (const t of d.tasks) {
+      if (out.length >= capacity) break;
       if (t.enabled === 1 && t.next_run_at !== null && t.next_run_at <= now && !running.has(t.id)) {
         t.next_run_at = computeNextRun(t, now, TZ); // 先占坑
         out.push({ ...t });

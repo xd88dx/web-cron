@@ -8,12 +8,12 @@
 // 现在 formatter 按时区缓存、cron 字段解析成集合并缓存、扫描时本地时间
 // 逐分钟递增、只在整点用 Intl 重新校准（顺带正确处理 DST 跳变）。
 
-const CACHE_MAX = 64;
+const CACHE_MAX = 512;
 function cached(cache, key, make) {
   let v = cache.get(key);
   if (v === undefined) {
     v = make();
-    if (cache.size >= CACHE_MAX) cache.clear();
+    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
     cache.set(key, v);
   }
   return v;
@@ -23,19 +23,22 @@ const tzFmtCache = new Map();
 const tsFmtCache = new Map();
 
 // APP_TIMEZONE 写错时回退 Asia/Shanghai 并告警一次，而不是全站 500
-const badTz = new Set();
+const tzResolveCache = new Map();
 function resolveTz(tz) {
   const name = tz || "Asia/Shanghai";
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: name });
-    return name;
-  } catch {
-    if (!badTz.has(name)) {
-      badTz.add(name);
+  let resolved = tzResolveCache.get(name);
+  if (resolved === undefined) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: name });
+      resolved = name;
+    } catch {
       console.warn(`[cron] 时区 ${name} 无效，回退 Asia/Shanghai`);
+      resolved = "Asia/Shanghai";
     }
-    return "Asia/Shanghai";
+    if (tzResolveCache.size >= 64) tzResolveCache.clear();
+    tzResolveCache.set(name, resolved);
   }
+  return resolved;
 }
 
 export function tzParts(date, tz) {
@@ -105,24 +108,31 @@ function parseCron(expr) {
   return cached(cronCache, String(expr || ""), () => {
     const f = String(expr || "").trim().split(/\s+/);
     if (f.length !== 5) return null;
-    return [
+    const sets = [
       parseField(f[0], 0, 59),
       parseField(f[1], 0, 23),
       parseField(f[2], 1, 31),
       parseField(f[3], 1, 12),
       parseField(f[4], 0, 7),
     ];
+    sets.domRestricted = !f[2].startsWith("*");
+    sets.dowRestricted = !f[4].startsWith("*");
+    return sets;
   });
 }
 
+function dateMatch(sets, p) {
+  if (!sets[3].has(p.month)) return false;
+  const dom = sets[2].has(p.day);
+  const dow = sets[4].has(p.weekday) || (p.weekday === 0 && sets[4].has(7));
+  if (sets.domRestricted && sets.dowRestricted) return dom || dow;
+  if (sets.domRestricted) return dom;
+  if (sets.dowRestricted) return dow;
+  return true;
+}
+
 function partsMatch(sets, p) {
-  return (
-    sets[0].has(p.minute) &&
-    sets[1].has(p.hour) &&
-    sets[2].has(p.day) &&
-    sets[3].has(p.month) &&
-    (sets[4].has(p.weekday) || (p.weekday === 0 && sets[4].has(7)))
-  );
+  return sets[0].has(p.minute) && sets[1].has(p.hour) && dateMatch(sets, p);
 }
 
 export function cronMatches(expr, date, tz) {
@@ -215,9 +225,22 @@ export function computeNextRun(task, afterTs, tz) {
       let guard = 0;
       while (t <= limit && guard++ < 300000) {
         if (partsMatch(sets, p)) { base = t; break; }
-        const dateOk = sets[2].has(p.day) && sets[3].has(p.month) &&
-          (sets[4].has(p.weekday) || (p.weekday === 0 && sets[4].has(7)));
-        if (!dateOk) {
+        if (!sets[3].has(p.month)) {
+          // 整月跳: 跳到下个命中月份的 1 号本地午夜
+          let nm = p.month;
+          do { nm = nm % 12 + 1; } while (!sets[3].has(nm));
+          const yearsAhead = nm <= p.month ? 1 : 0;
+          const targetWall = Date.UTC(p.year + yearsAhead, nm - 1, 1);
+          let guess = t + Math.round((targetWall - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute)) / 60000) * 60000;
+          let pp = tzParts(new Date(guess), tz);
+          for (let i = 0; i < 4; i++) {
+            const diffMin = Math.round((targetWall - Date.UTC(pp.year, pp.month - 1, pp.day, pp.hour, pp.minute)) / 60000);
+            if (diffMin === 0) break;
+            guess += diffMin * 60000;
+            pp = tzParts(new Date(guess), tz);
+          }
+          t = guess; p = pp;
+        } else if (!dateMatch(sets, p)) {
           [t, p] = nextDayStart(t, p, tz);
         } else if (!sets[1].has(p.hour)) {
           t += (60 - p.minute) * 60000;

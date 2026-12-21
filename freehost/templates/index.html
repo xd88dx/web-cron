@@ -347,7 +347,7 @@ a{color:var(--blue);text-decoration:none}
     <h3>🔐 web-cron 管理登录</h3>
     <div class="frow"><label>访问密码</label><input id="loginPwd" type="password" onkeydown="if(event.key==='Enter')doLogin()"></div>
     <div class="err" id="loginErr"></div>
-    <div class="mfoot"><button class="primary" onclick="doLogin()">登录</button></div>
+    <div class="mfoot"><button class="primary" id="btnLogin" onclick="doLogin()">登录</button></div>
   </div>
 </div>
 
@@ -381,19 +381,33 @@ async function api(path, opts){
   } finally { if (timer) clearTimeout(timer); }
   if (r.status === 401){ document.getElementById('loginOverlay').classList.add('show'); throw new Error('unauthorized'); }
   const data = await r.json().catch(()=>({}));
-  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  if (!r.ok){ const e = new Error(data.error || ('HTTP ' + r.status)); e.status = r.status; throw e; }
   return data;
 }
+let loginBusy = false;
 async function doLogin(){
+  if (loginBusy) return;  // 防连点
+  loginBusy = true;
+  const btn = document.getElementById('btnLogin');
+  if (btn) btn.disabled = true;
   try{
     await api('/api/login', {method:'POST', body: JSON.stringify({password: document.getElementById('loginPwd').value})});
     document.getElementById('loginOverlay').classList.remove('show');
     document.getElementById('loginErr').textContent = '';
     document.getElementById('btnLogout').classList.remove('hidden');
     load();
-  }catch(e){ document.getElementById('loginErr').textContent = '密码错误'; }
+  }catch(e){
+    // 区分密码错误 / 限流 / 网络错误，旧实现一律报「密码错误」
+    document.getElementById('loginErr').textContent =
+      e.status === 401 ? '密码错误' :
+      e.status === 429 ? (e.message || '登录失败次数过多，请 5 分钟后再试') :
+      ('登录失败: ' + e.message);
+  }finally{
+    loginBusy = false;
+    if (btn) btn.disabled = false;
+  }
 }
-function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 
 // ---- 刷新与反馈优化 ----
@@ -406,11 +420,11 @@ function scheduleRender(){
 // 数据与筛选条件都没变时跳过整表重建（每 15 秒自动刷新大多数时候无变化，
 // 旧实现照样重建 tbody、分组下拉，hover/选中/滚动位置都被打断）。
 function renderSig(d){
+  // 服务端 version 内容指纹 + 筛选条件，旧实现对全量数据 JSON.stringify
   var ft=document.getElementById('filterText');
-  var fm=document.getElementById('filterMode');
   var fe=document.getElementById('filterEnabled');
   var fg=document.getElementById('filterGroup');
-  return JSON.stringify(d)+'|'+(ft?ft.value:'')+'|'+(fm?fm.value:'')+'|'+(fe?fe.value:'')+'|'+(fg?fg.value:'');
+  return (d.version||'')+'|'+(ft?ft.value:'')+'|'+(fe?fe.value:'')+'|'+(fg?fg.value:'');
 }
 function setBusy(btn,on){
   if(!btn) return;
@@ -436,6 +450,9 @@ function render(data){
   if (sig === render._sig) return;
   render._sig = sig;
   if (authRequired) document.getElementById('btnLogout').classList.remove('hidden');
+  const persisted = distinctGroups(data.tasks);
+  for (let i = sessionGroups.length - 1; i >= 0; i--)
+    if (persisted.indexOf(sessionGroups[i]) >= 0) sessionGroups.splice(i, 1);
   const s = data.stats;
   document.getElementById('stTasks').textContent = s.tasks;
   document.getElementById('stEnabled').textContent = s.enabled;
@@ -481,7 +498,7 @@ function render(data){
   document.getElementById('noMatchBox').classList.toggle('hidden', !(data.tasks.length > 0 && list.length === 0));
 }
 
-let LAST = null, LASTDATA = null, dragBusy = false;
+let LASTDATA = null, dragBusy = false;
 
 // 分组：编辑表单 combobox 与表格筛选共用
 // 自定义分组下拉（combobox）：fGroup 隐藏 input 存值；面板内每项带 改/删，
@@ -493,7 +510,7 @@ function distinctGroups(tasks){
   for (const t of tasks){ const g = t.group; if (g && gs.indexOf(g) < 0) gs.push(g); }
   return gs.sort();
 }
-function taskMatchText(t){ return ((t.name || '') + ' ' + (t.url || '')).toLowerCase(); }
+function taskMatchText(t){ return ((t.name || '') + ' ' + (t.url || '') + ' ' + (t.group || '') + ' ' + (t.method || '') + ' ' + (t.schedule_type === 'cron' ? (t.cron_expr || '') : '')).toLowerCase(); }
 function resetFilter(){
   document.getElementById('filterText').value = '';
   document.getElementById('filterEnabled').value = '';
@@ -511,7 +528,7 @@ function refreshGroupCombo(tasks){
     const gv = esc(g);
     if (renamingGroup === g){
       html += '<div class="combo-item"><div class="combo-rename">' +
-        '<input id="groupRenameInput" value="' + gv + '" onkeydown="if(event.key===\'Enter\'){event.preventDefault();groupRenameApply();}else if(event.key===\'Escape\'){renamingGroup=null;refreshGroupCombo(LAST ? LAST.tasks : []);}">' +
+        '<input id="groupRenameInput" value="' + gv + '" onkeydown="if(event.key===\'Enter\'){event.preventDefault();groupRenameApply();}else if(event.key===\'Escape\'){renamingGroup=null;refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);}">' +
         '<button class="mini" onclick="groupRenameApply()" title="确认修改">✓</button></div></div>';
     }else{
       html += '<div class="combo-item"><span class="cname' + (g === v ? ' on' : '') + '" data-v="' + gv + '" onclick="groupComboPick(this)" title="' + gv + '">' + gv + '</span>' +
@@ -525,7 +542,7 @@ function groupComboToggle(){
   const pop = document.getElementById('groupComboPop');
   if (pop.classList.contains('hidden')){
     renamingGroup = null;
-    refreshGroupCombo(LAST ? LAST.tasks : []);
+    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
     document.getElementById('groupAddInput').value = '';
     pop.classList.remove('hidden');
   }else{
@@ -534,21 +551,21 @@ function groupComboToggle(){
 }
 function groupComboPick(el){
   document.getElementById('fGroup').value = el.getAttribute('data-v');
-  refreshGroupCombo(LAST ? LAST.tasks : []);
+  refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
   document.getElementById('groupComboPop').classList.add('hidden');
 }
 function groupComboAdd(){
   const inp = document.getElementById('groupAddInput');
   const name = (inp.value || '').trim();
   if (!name) return;
-  if (sessionGroups.indexOf(name) < 0) sessionGroups.push(name);
+  if (sessionGroups.indexOf(name) < 0 && sessionGroups.length < 50) sessionGroups.push(name);
   document.getElementById('fGroup').value = name;
-  refreshGroupCombo(LAST ? LAST.tasks : []);
+  refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
   document.getElementById('groupComboPop').classList.add('hidden');
 }
 function groupRenameStart(btn){
   renamingGroup = btn.getAttribute('data-v');
-  refreshGroupCombo(LAST ? LAST.tasks : []);
+  refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
   const inp = document.getElementById('groupRenameInput');
   if (inp){ inp.focus(); inp.select(); }
 }
@@ -556,17 +573,17 @@ async function groupRenameApply(){
   const from = renamingGroup;
   if (!from) return;
   const to = (document.getElementById('groupRenameInput').value || '').trim();
-  if (!to || to === from){ renamingGroup = null; refreshGroupCombo(LAST ? LAST.tasks : []); return; }
-  const merge = distinctGroups(LAST ? LAST.tasks : []).indexOf(to) >= 0;
+  if (!to || to === from){ renamingGroup = null; refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []); return; }
+  const merge = distinctGroups(LASTDATA ? LASTDATA.tasks : []).indexOf(to) >= 0;
   if (merge && !confirm('分组「' + to + '」已存在，重命名将把两组合并，确认？')) return;
-  const ids = (LAST ? LAST.tasks : []).filter(t => t.group === from).map(t => t.id);
+  const ids = (LASTDATA ? LASTDATA.tasks : []).filter(t => t.group === from).map(t => t.id);
   if (!ids.length){
     // 会话内 ＋ 新建、尚未随任务保存的分组：无任务可批量改，本地改名即可
     const si = sessionGroups.indexOf(from);
     if (si >= 0) sessionGroups[si] = to;
     if (document.getElementById('fGroup').value === from) document.getElementById('fGroup').value = to;
     renamingGroup = null;
-    refreshGroupCombo(LAST ? LAST.tasks : []);
+    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
     toast('已重命名');
     return;
   }
@@ -578,18 +595,18 @@ async function groupRenameApply(){
     if (document.getElementById('fGroup').value === from) document.getElementById('fGroup').value = to;
     toast('已重命名' + (merge ? '（两组已合并）' : ''));
     await load();
-    refreshGroupCombo(LAST ? LAST.tasks : []);
+    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
   }catch(e){ toast('重命名失败: ' + e.message); }
 }
 async function groupDelete(btn){
   const name = btn.getAttribute('data-v');
-  const ids = (LAST ? LAST.tasks : []).filter(t => t.group === name).map(t => t.id);
+  const ids = (LASTDATA ? LASTDATA.tasks : []).filter(t => t.group === name).map(t => t.id);
   if (!ids.length){
     // 会话内新建、无任务的分组：本地移除即可
     const si = sessionGroups.indexOf(name);
     if (si >= 0) sessionGroups.splice(si, 1);
     if (document.getElementById('fGroup').value === name) document.getElementById('fGroup').value = '';
-    refreshGroupCombo(LAST ? LAST.tasks : []);
+    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
     toast('分组已删除');
     return;
   }
@@ -601,7 +618,7 @@ async function groupDelete(btn){
     if (document.getElementById('fGroup').value === name) document.getElementById('fGroup').value = '';
     toast('分组已删除');
     await load();
-    refreshGroupCombo(LAST ? LAST.tasks : []);
+    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
   }catch(e){ toast('删除失败: ' + e.message); }
 }
 // 面板外点击自动收起。注意：点 改/删 后 refreshGroupCombo 会重建面板内容，原按钮节点已
@@ -620,8 +637,7 @@ async function load(){
   if (loadBusy){ loadQueued = true; return; }  // 慢链路下防请求堆叠/乱序渲染
   loadBusy = true;
   try{
-    LAST = await api('/api/tasks');
-    render(LAST);
+    render(await api('/api/tasks'));
   }catch(e){ if (e.message !== 'unauthorized') toast('加载失败: ' + e.message); }
   finally{
     loadBusy = false;
@@ -683,14 +699,14 @@ async function saveReorder(ids){
     const dst = +tr.getAttribute('data-id');
     const r = tr.getBoundingClientRect();
     const before = e.clientY - r.top < r.height / 2;
-    if (dst && dst !== dragId && LAST) {
-      const ids = LAST.tasks.map(t => t.id).filter(i => i !== dragId);
+    if (dst && dst !== dragId && LASTDATA) {
+      const ids = LASTDATA.tasks.map(t => t.id).filter(i => i !== dragId);
       const idx = ids.indexOf(dst);
       if (idx >= 0) {
         ids.splice(before ? idx : idx + 1, 0, dragId);
-        const byId = {}; LAST.tasks.forEach(t => { byId[t.id] = t; });
-        LAST.tasks = ids.map(i => byId[i]);
-        render(LAST);      // 乐观更新：先按新顺序渲染，保存失败由 load() 回滚
+        const byId = {}; LASTDATA.tasks.forEach(t => { byId[t.id] = t; });
+        LASTDATA.tasks = ids.map(i => byId[i]);
+        render(LASTDATA);      // 乐观更新：先按新顺序渲染，保存失败由 load() 回滚
         saveReorder(ids);
       }
     }
@@ -702,18 +718,19 @@ async function saveReorder(ids){
   });
 })();
 
+let editSeq = 0;
 function openEdit(id){
   editingId = id;
+  const seq = ++editSeq;  // 竞态守卫：快速切换编辑对象时旧响应不串表单
   document.getElementById('editErr').textContent = '';
   document.getElementById('editTitle').textContent = id ? '编辑任务' : '新建任务';
-  // 用列表已缓存的数据立即打开：旧实现每次点编辑都先请求 /api/tasks，
-  // 慢链路下点了没反应、像卡死。仅在尚无缓存时才请求。
-  const ready = LASTDATA ? Promise.resolve(LASTDATA) : api('/api/tasks');
-  ready.then(data=>{
-    const t = data.tasks.find(x=>x.id===id) || {};
+  // 列表已瘦身（不含 headers/body），编辑时按 id 拉详情
+  const ready = id ? api('/api/tasks/' + id).then(r => r.task) : Promise.resolve({});
+  ready.then(t=>{
+    if (seq !== editSeq) return;
     document.getElementById('fName').value = t.name || '';
     document.getElementById('fGroup').value = t.group || '';
-    refreshGroupCombo(data.tasks);
+    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
     document.getElementById('fUrl').value = t.url || '';
     document.getElementById('fMethod').value = t.method || 'GET';
     document.getElementById('fTimeout').value = t.timeout_seconds ?? 30;
@@ -727,7 +744,7 @@ function openEdit(id){
     document.getElementById('fStype').dispatchEvent(new Event('change'));
     document.getElementById('editOverlay').classList.add('show');
     editSnapshot = formSnapshot();
-  }).catch(()=>{});
+  }).catch(e=>{ if (seq === editSeq) toast('加载任务详情失败: ' + e.message); });
 }
 // 编辑弹窗：有未保存改动时，点遮罩 / Esc / 取消 都先二次确认，避免误关丢输入。
 var editSnapshot = null;

@@ -541,7 +541,7 @@ async function groupDelete(btn){
   }catch(e){ toast('删除失败: '+e.message); }
 }
 function $(id){ return document.getElementById(id); }
-function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 var fmtCache={};
 function fmt(ts){
   if(!ts) return '';
@@ -556,7 +556,9 @@ function fmt(ts){
   }
   catch(e){ return new Date(ts).toISOString(); }
 }
-function hdr(){ var h={'Content-Type':'application/json'}, p=localStorage.getItem('cw_pwd'); if(p) h['X-Auth']=p; return h; }
+// 认证走 HttpOnly 会话 cookie，密码不落 localStorage（旧版残留清掉）
+try{ localStorage.removeItem('cw_pwd'); }catch(e){}
+function hdr(){ return {'Content-Type':'application/json'}; }
 function toast(msg){ var t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(t._h); t._h=setTimeout(function(){t.classList.remove('show');},2600); }
 
 // ---- 刷新与反馈优化 ----
@@ -597,24 +599,34 @@ async function api(path, opts){
     opts.signal = ctrl.signal;
     timer = setTimeout(function(){ ctrl.abort(); }, timeoutMs);
   }
-  var r;
-  try{ r = await fetch(path, opts); }
-  catch(e){
+  var r, d;
+  try{
+    r = await fetch(path, opts);
+    // 超时必须覆盖 body 读取：旧实现 fetch 返回响应头就在 finally 清 timer，
+    // 服务端发头后挂住 body 时 loadBusy 永不释放、自动刷新永久失效。
+    d = await r.json().catch(function(){return {};});
+  }catch(e){
     if(e && e.name === 'AbortError') throw new Error('请求超时，请检查网络或服务状态');
     throw e;
   } finally { if(timer) clearTimeout(timer); }
   if(r.status===401){ $('loginOverlay').classList.add('show'); throw new Error('unauthorized'); }
-  var d = await r.json().catch(function(){return {};});
-  if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
-  return d;
+  if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));  return d;
 }
+var loginBusy=false;
 async function doLogin(){
+  if(loginBusy) return;
+  loginBusy=true;
+  var btn=document.querySelector('#loginOverlay .primary');
+  if(btn) btn.disabled=true;
   try{
     var r = await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('loginPwd').value})});
-    if(!r.ok) throw new Error('bad');
-    localStorage.setItem('cw_pwd',$('loginPwd').value);
+    if(r.status===429){ $('loginErr').textContent='登录失败次数过多，请 5 分钟后再试'; return; }
+    if(!r.ok){ $('loginErr').textContent='密码错误'; return; }
+    try{ localStorage.removeItem('cw_pwd'); }catch(e){}
+    $('loginPwd').value='';
     $('loginOverlay').classList.remove('show'); $('loginErr').textContent=''; load();
-  }catch(e){ $('loginErr').textContent='密码错误'; }
+  }catch(e){ $('loginErr').textContent='网络错误，请检查连接后重试'; }
+  finally{ loginBusy=false; if(btn) btn.disabled=false; }
 }
 function onModeChange(){
   var m=$('fMode').value, b=m==='browser', s=m==='ssh';
@@ -874,9 +886,17 @@ async function saveReorder(ids){
   });
 })();
 function taskById(id){ return TASKS.find(function(t){return t.id===id;}) || {}; }
-function openEdit(id){
+var editSeq=0;
+async function openEdit(id){
+  var seq=++editSeq;
   editingId=id; $('editErr').textContent=''; $('editTitle').textContent=id?'编辑任务':'新建任务';
-  var t=taskById(id);
+  var t={};
+  if(id){
+    // 列表接口只回展示字段，编辑详情（含凭据字段）按 id 单查
+    try{ t=(await api('/api/tasks/'+id)).task || {}; }
+    catch(e){ if(seq===editSeq) toast('读取任务失败: '+e.message); return; }
+    if(seq!==editSeq) return; // 快速切换编辑对象时旧响应不串表单
+  }
   $('fName').value=t.name||''; $('fGroup').value=t.group||''; refreshGroupCombo(); $('fUrl').value=t.url||''; $('fMethod').value=t.method||'GET';
   $('fTimeout').value=t.timeout_seconds==null?30:t.timeout_seconds;
   $('fRetries').value=t.retries==null?0:t.retries;
@@ -978,7 +998,11 @@ async function delTask(id,btn){
   catch(e){ toast(e.message); }
   finally{ setBusy(btn,false); }
 }
-function shotBtn(name){ return '<button class="mini" onclick="viewShot(\''+esc(name)+'\')">查看截图</button>'; }
+function shotBtn(name){ return '<button class="mini" data-shot="'+esc(name)+'">查看截图</button>'; }
+document.addEventListener('click',function(e){
+  var b=e.target && e.target.closest ? e.target.closest('[data-shot]') : null;
+  if(b) viewShot(b.getAttribute('data-shot'));
+});
 async function viewShot(name){
   try{
     var r=await fetch('/api/screenshot?name='+encodeURIComponent(name),{headers:hdr()});
@@ -1014,7 +1038,7 @@ async function showLog(id){
           '<td class="muted">'+(h.status_code==null?'-':h.status_code)+'<br>'+h.duration_ms+'ms</td>'+
           '<td>'+detail+'</td></tr>';
       }).join('')+'</tbody></table>';
-  }catch(e){ $('logBody').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
+  }catch(e){ if(currentLogId===id) $('logBody').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
 }
 async function clearLog(btn){
   if(currentLogId==null || (btn && btn.disabled)) return;
@@ -1049,7 +1073,11 @@ document.addEventListener('click', function(e){
   }
 });
 $('btnNew').onclick=function(){openEdit(null);};
-$('btnLogout').onclick=function(){ localStorage.removeItem('cw_pwd'); location.reload(); };
+$('btnLogout').onclick=async function(){
+  try{ await fetch('/api/logout',{method:'POST'}); }catch(e){}
+  try{ localStorage.removeItem('cw_pwd'); }catch(e){}
+  location.reload();
+};
 $('btnExport').onclick=doExport;
 $('btnImport').onclick=function(){ $('importFile').click(); };
 $('importFile').onchange=async function(ev){

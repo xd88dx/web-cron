@@ -157,4 +157,15 @@ t("browserHeaders: POST 不附加导航类 Sec-Fetch 头", () => {
   assert.ok(!("Sec-Fetch-Dest" in h));
 });
 
+
+t("cron 日/星期都受限取 OR（标准 cron 语义）", () => {
+  // 2026-12-21 周一非 1 号; 2027-01-01 周五是 1 号（上海 00:00 = 前日 16:00Z）
+  assert.equal(cronMatches("0 0 1 * 1", new Date("2026-12-20T16:00:00Z"), "Asia/Shanghai"), true);
+  assert.equal(cronMatches("0 0 1 * 1", new Date("2026-12-31T16:00:00Z"), "Asia/Shanghai"), true);
+  assert.equal(cronMatches("0 0 1 * 1", new Date("2026-12-22T16:00:00Z"), "Asia/Shanghai"), false);
+  const next = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 1 * 1" },
+    Date.parse("2026-12-21T00:00:00Z"), "Asia/Shanghai");
+  assert.equal(fmtTs(next, "Asia/Shanghai"), "2026-12-28 00:00:00");
+});
+
 console.log("\n全部 " + n + " 项通过");

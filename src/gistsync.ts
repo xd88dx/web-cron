@@ -12,7 +12,13 @@ import { read, mutate, makeTask, taskDefaults, normalizeSshKey, sweepOrphanArtif
 import { validateTask, type TaskFields } from "./validate.js";
 import type { Task, StoreData, SshKey } from "./types.js";
 
-const TZ = process.env.APP_TIMEZONE || "Asia/Shanghai";
+const TZ = (() => {
+  const tz = process.env.APP_TIMEZONE || "Asia/Shanghai";
+  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return tz; }
+  catch { return "Asia/Shanghai"; }
+})();
+const MAX_REMOTE_TASKS = 1000;
+const MAX_REMOTE_BYTES = 8 * 1024 * 1024;
 
 export const GIST_API = "https://api.github.com/gists";
 export const GIST_FILE = "web-cron.json";
@@ -103,7 +109,14 @@ function normalizeForHash(raw: any): Task | null {
 }
 
 export function hashLikeLocal(tasks: any[], rawKeys: any[] = []): string {
-  const normalized = tasks.map(normalizeForHash).filter((t): t is Task => t !== null);
+  const seen = new Set<string>();
+  const normalized = tasks.map(normalizeForHash).filter((t): t is Task => {
+    if (t === null) return false;
+    const k = t.name + "\n" + t.url; // 与 pull 去重口径一致，重复条目不进指纹
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
   return configHash(normalized, canonicalRemoteKeys(rawKeys));
 }
 
@@ -131,15 +144,48 @@ async function gistError(r: Response): Promise<string> {
 
 // GitHub Gist API 单文件 content 超过约 1MB 会截断并带 truncated + raw_url，
 // 必须走 raw_url 拉全文，否则 JSON 解析失败、自动同步还会误判远端为空反向覆盖。
-async function gistFileContent(j: any, token: string): Promise<string> {
+// 返回 null = Gist 里没有该文件（与「文件存在但任务为空数组」严格区分）。
+async function readCapped(r: Response, cap: number): Promise<string> {
+  if (!r.body) {
+    const t = await r.text();
+    if (t.length > cap) throw new Error("Gist 内容过大（上限 8MB）");
+    return t;
+  }
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let out = "", total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error("Gist 内容过大（上限 8MB）");
+    }
+    out += decoder.decode(value, { stream: true });
+  }
+  return out + decoder.decode();
+}
+
+async function gistFileContent(j: any, token: string): Promise<string | null> {
   const f = j?.files?.[GIST_FILE];
-  if (!f) return "";
+  if (!f) return null;
+  if (typeof f.content === "string" && f.content.length > MAX_REMOTE_BYTES) {
+    throw new Error("Gist 内容过大（上限 8MB）");
+  }
   if (f.truncated && f.raw_url) {
-    const r = await fetch(f.raw_url, {
-      headers: gistHeaders(token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    // raw_url 只允许 https + githubusercontent.com 域才带 Authorization，
+    // 防异常响应把 Token 发往任意主机。
+    let u: URL;
+    try { u = new URL(String(f.raw_url)); } catch { throw new Error("Gist raw_url 无效"); }
+    const hostOk = u.protocol === "https:" &&
+      (u.hostname === "githubusercontent.com" || u.hostname.endsWith(".githubusercontent.com"));
+    const r = await fetch(u, {
+      headers: hostOk ? gistHeaders(token) : { "user-agent": "web-cron" },
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     });
     if (!r.ok) throw new Error("读取 Gist 全文失败: HTTP " + r.status);
-    return await r.text();
+    return await readCapped(r, MAX_REMOTE_BYTES);
   }
   return typeof f.content === "string" ? f.content : "";
 }
@@ -182,7 +228,7 @@ async function pushCoreInner(now: number, reason: string): Promise<SyncOutcome> 
   let r: Response;
   try {
     r = g.gist_id
-      ? await fetch(`${GIST_API}/${g.gist_id}`, {
+      ? await fetch(`${GIST_API}/${encodeURIComponent(g.gist_id)}`, {
           method: "PATCH", headers: gistHeaders(g.token),
           signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
           body: JSON.stringify({ files: { [GIST_FILE]: { content } } }),
@@ -201,11 +247,7 @@ async function pushCoreInner(now: number, reason: string): Promise<SyncOutcome> 
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json() as any;
   const gist_id = String(j.id || g.gist_id || "");
-  const patch: Partial<ReturnType<typeof gistConfig>> = {
-    gist_id, baseline_hash: hash, synced_at: now, last_result: reason,
-  };
-  if (gist_id !== g.gist_id) patch.gist_id = gist_id;
-  await setGist(patch);
+  await setGist({ gist_id, baseline_hash: hash, synced_at: now, last_result: reason });
   return { action: g.gist_id ? "pushed" : "created", gist_id, html_url: j.html_url || "" };
 }
 
@@ -220,9 +262,11 @@ export function mergeRemoteKeys(store: StoreData, rawKeys: any, now: number): nu
   const localByName = new Map(store.sshKeys.map((k) => [k.name, k]));
   const next: SshKey[] = [];
   const seen = new Set<string>();
-  for (const rk of Array.isArray(rawKeys) ? rawKeys : []) {
+  for (const rk of rawKeys) {
+    if (next.length >= 50) break;
     const k = normalizeSshKey(rk);
-    if (!k.name || !k.private_key || seen.has(k.name)) continue;
+    if (!k.name || k.name.length > 100 || !k.private_key ||
+        k.private_key.length > 65536 || k.passphrase.length > 256 || seen.has(k.name)) continue;
     seen.add(k.name);
     const hit = localByName.get(k.name);
     if (hit) {
@@ -250,7 +294,7 @@ async function pullCoreInner(now: number, reason: string): Promise<SyncOutcome> 
   if (!g.gist_id) throw new Error("还没有 Gist ID，可先执行「上传到 Gist」自动创建");
   let r: Response;
   try {
-    r = await fetch(`${GIST_API}/${g.gist_id}`, {
+    r = await fetch(`${GIST_API}/${encodeURIComponent(g.gist_id)}`, {
       headers: gistHeaders(g.token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     });
   } catch (e: any) {
@@ -259,18 +303,27 @@ async function pullCoreInner(now: number, reason: string): Promise<SyncOutcome> 
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json() as any;
   const content = await gistFileContent(j, g.token);
-  if (!content) throw new Error(`Gist 中没有找到 ${GIST_FILE}`);
+  if (content === null) throw new Error(`Gist 中没有找到 ${GIST_FILE}`);
   let d: any;
   try { d = JSON.parse(content); } catch { throw new Error("Gist 备份内容不是合法 JSON"); }
-  const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
-  if (!tasks.length) throw new Error("Gist 备份中没有任务数据");
+  if (!Array.isArray(d?.tasks)) throw new Error("Gist 备份中没有任务数据");
+  // 合法空数组 = 对方删光了全部任务，拉取应传播删除（清空本地），
+  // 与文件缺失/内容损坏严格区分，后两者绝不清空。
+  const tasks = d.tasks;
+  if (tasks.length > MAX_REMOTE_TASKS) {
+    throw new Error(`Gist 备份任务过多（${tasks.length}，上限 ${MAX_REMOTE_TASKS}）`);
+  }
   let imported = 0, skipped = 0;
   await mutate((store: StoreData) => {
     const used = new Set<number>();
+    const seenKeys = new Set<string>();
     const nextTasks: Task[] = [];
     for (const raw of tasks) {
       let f: TaskFields;
       try { f = validateTask(raw); } catch { skipped++; continue; }
+      const dedupKey = f.name + "\n" + f.url;
+      if (seenKeys.has(dedupKey)) { skipped++; continue; }
+      seenKeys.add(dedupKey);
       const enabled = raw.enabled === 0 ? 0 : 1;
       // 保留备份里的排序（0/缺失按 0，列表按 id 兜底）；不发明新值，保证拉取后指纹与 Gist 一致
       const so = Number(raw.sort_order) > 0 ? Number(raw.sort_order) : 0;
@@ -295,9 +348,11 @@ async function pullCoreInner(now: number, reason: string): Promise<SyncOutcome> 
       }
       imported++;
     }
-    // 远端条目全部校验失败时中止，绝不能把本地任务清空（内容损坏/三版共用
-    // 一个 Gist 且条目不兼容时最容易触发）；抛错触发 mutate 回滚，不落盘。
-    if (imported === 0) throw new Error("Gist 备份中没有可导入的任务，已取消拉取");
+    // 远端有条目但全部校验失败时中止，绝不能把本地任务清空（内容损坏/三版
+    // 共用一个 Gist 且条目不兼容时最容易触发）；合法空数组不在此列。
+    if (tasks.length > 0 && imported === 0) {
+      throw new Error("Gist 备份中没有可导入的任务，已取消拉取");
+    }
     store.tasks = nextTasks;
     mergeRemoteKeys(store, d?.sshKeys, now);
     // 清理孤儿日志：不被任何现存任务引用的历史（含历史拉取遗留的）一次性扫掉
@@ -325,111 +380,122 @@ async function recordResult(msg: string): Promise<void> {
   await setGist({ synced_at: Date.now(), last_result: msg });
 }
 
-// 三方对比决策。返回 null 表示无需动作（未启用 / 单飞行中）
-async function autoSyncOnce(trigger: "mutation" | "timer"): Promise<string | null> {
-  const now = Date.now();
-  const g = gistConfig();
-  if (!g.token || !g.auto) return null;
-  if (!g.gist_id) {
-    // 从未推过：本地有任务就直接推（建立基线），空则无事可做
-    if (!read().tasks.length) return null;
-    await pushCore(now, "已推送");
-    return "pushed";
-  }
-  // 拉取 Gist 现状
-  let resp: Response;
-  try {
-    resp = await fetch(`${GIST_API}/${g.gist_id}`, {
-      headers: gistHeaders(g.token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
-    });
-  } catch (e: any) {
-    await recordResult("自动同步失败：无法访问 GitHub API：" + String(e?.message || e));
-    return null;
-  }
-  if (!resp.ok) {
-    await recordResult("自动同步失败：" + await gistError(resp));
-    return null;
-  }
-  const j = await resp.json() as any;
-  let remoteTasks: any[] | null = null;
-  let remoteKeys: any[] = [];
-  let content = "";
-  try {
-    content = await gistFileContent(j, g.token);
-  } catch (e: any) {
-    await recordResult("自动同步失败：" + String(e?.message || e));
-    return null;
-  }
-  if (content) {
+// 三方对比决策 + 执行全程持同一把同步锁：旧实现决策在锁外、只有最后
+// push/pull 入锁，手动推/拉可插入决策与执行之间按过期状态覆盖新状态。
+// 锁内调用 Inner 版避免自死锁。远端三态严格区分：
+//   文件缺失（remoteHash=""）→ 本地重新推送恢复
+//   合法空数组（remoteHash=空配置指纹）→ 对方删光，拉取传播删除
+//   解析失败/超限 → 中止本轮，绝不反向覆盖
+async function autoSyncOnce(): Promise<string | null> {
+  return withSyncLock(async () => {
+    const now = Date.now();
+    const g = gistConfig();
+    if (!g.token || !g.auto) return null;
+    if (!g.gist_id) {
+      if (!read().tasks.length && !read().sshKeys.length) return null;
+      await pushCoreInner(now, "已推送");
+      return "pushed";
+    }
+    let resp: Response;
     try {
-      const d = JSON.parse(content);
-      if (Array.isArray(d?.tasks)) remoteTasks = d.tasks;
-      if (Array.isArray(d?.sshKeys)) remoteKeys = d.sshKeys;
-    } catch {
-      // 内容损坏必须中止本轮：旧实现按远端为空处理，会反向推送覆盖远端
-      await recordResult("自动同步失败：Gist 内容不是合法 JSON，已跳过");
+      resp = await fetch(`${GIST_API}/${encodeURIComponent(g.gist_id)}`, {
+        headers: gistHeaders(g.token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+      });
+    } catch (e: any) {
+      await recordResult("自动同步失败：无法访问 GitHub API：" + String(e?.message || e));
       return null;
     }
-  }
-  const remoteHash = remoteTasks && remoteTasks.length
-    ? hashLikeLocal(remoteTasks, remoteKeys) : "";
-
-  const store = read();
-  const localHash = configHash(store.tasks, store.sshKeys);
-  const base = g.baseline_hash;
-
-  if (!base) {
-    // 本机从未与该 Gist 同步过：以 Gist 为准（新机器加入轮换直接拿最新配置）
-    if (remoteHash === localHash) {
-      await setGist({ baseline_hash: remoteHash, synced_at: now, last_result: "已建立基线" });
-      return "baseline";
+    if (!resp.ok) {
+      await recordResult("自动同步失败：" + await gistError(resp));
+      return null;
     }
-    if (!remoteHash) {
-      if (!localHash) return null;
-      await pushCore(now, "已推送");
+    const j = await resp.json() as any;
+    let content: string | null;
+    try {
+      content = await gistFileContent(j, g.token);
+    } catch (e: any) {
+      await recordResult("自动同步失败：" + String(e?.message || e));
+      return null;
+    }
+    let remoteHash = ""; // 文件缺失
+    if (content !== null) {
+      let d: any;
+      try { d = JSON.parse(content); } catch {
+        await recordResult("自动同步失败：Gist 内容不是合法 JSON，已跳过");
+        return null;
+      }
+      if (!Array.isArray(d?.tasks)) {
+        await recordResult("自动同步失败：Gist 内容缺少任务数组，已跳过");
+        return null;
+      }
+      if (d.tasks.length > MAX_REMOTE_TASKS) {
+        await recordResult(`自动同步失败：Gist 任务过多（上限 ${MAX_REMOTE_TASKS}），已跳过`);
+        return null;
+      }
+      // 缺 sshKeys 字段（旧版本推送）：指纹按本地密钥算，避免误判远端删了密钥
+      const remoteKeys = Array.isArray(d.sshKeys) ? d.sshKeys : read().sshKeys;
+      remoteHash = hashLikeLocal(d.tasks, remoteKeys);
+    }
+
+    const store = read();
+    const localHash = configHash(store.tasks, store.sshKeys);
+    const base = g.baseline_hash;
+
+    if (!base) {
+      // 本机从未与该 Gist 同步过：以 Gist 为准（新机器加入轮换直接拿最新配置）
+      if (remoteHash && remoteHash === localHash) {
+        await setGist({ baseline_hash: remoteHash, synced_at: now, last_result: "已建立基线" });
+        return "baseline";
+      }
+      if (!remoteHash) {
+        await pushCoreInner(now, "已推送");
+        return "pushed";
+      }
+      await pullCoreInner(now, "已拉取");
+      return "pulled";
+    }
+
+    if (remoteHash && localHash === remoteHash) {
+      if (base !== localHash) {
+        await setGist({ baseline_hash: localHash, synced_at: now, last_result: "已同步" });
+      }
+      return "same";
+    }
+    const localChanged = localHash !== base;
+    const remoteChanged = remoteHash !== base;
+    if (!localChanged && !remoteChanged) return "same";
+    if (localChanged && !remoteChanged) {
+      await pushCoreInner(now, "已推送");
       return "pushed";
     }
-    await pullCore(now, "已拉取");
-    return "pulled";
-  }
-
-  if (localHash === remoteHash) {
-    // 两边已一致但基线旧（如上次推成功后写基线失败）：直接对齐基线，
-    // 否则会被误判为「两边都改」永久冲突。
-    if (base !== localHash) {
-      await setGist({ baseline_hash: localHash, synced_at: now, last_result: "已同步" });
+    if (remoteChanged && !localChanged) {
+      if (!remoteHash) {
+        await pushCoreInner(now, "已推送"); // 文件被删：本地是最后一致状态，推回去
+        return "pushed";
+      }
+      await pullCoreInner(now, "已拉取"); // 含合法空数组：传播删光
+      return "pulled";
     }
-    return "same";
-  }
-  const localChanged = localHash !== base;
-  const remoteChanged = remoteHash !== base;
-  if (!localChanged && !remoteChanged) return "same";
-  if (localChanged && !remoteChanged) {
-    await pushCore(now, "已推送");
-    return "pushed";
-  }
-  if (remoteChanged && !localChanged) {
-    if (!remoteHash) {
-      // Gist 上文件被删：本地是最后一致状态，重新推上去
-      await pushCore(now, "已推送");
-      return "pushed";
-    }
-    await pullCore(now, "已拉取");
-    return "pulled";
-  }
-  // 两边都改过：跳过并告警，等人工选择上传或下载
-  await recordResult("⚠ 冲突：本地与 Gist 都有修改，已跳过自动同步，请手动选择上传或下载");
-  return "conflict";
+    await recordResult("⚠ 冲突：本地与 Gist 都有修改，已跳过自动同步，请手动选择上传或下载");
+    return "conflict";
+  });
 }
 
-// 单飞行 + 免重入；错误落进 last_result，不抛出
+// 单飞行 + pending 合并：同步期间的新触发不丢弃，当前轮结束后立刻补跑一轮
+// （旧实现直接 return，本地修改只能等兜底轮询，最长 interval_min 分钟）。
+let syncPending = false;
 async function autoSync(trigger: "mutation" | "timer"): Promise<void> {
-  if (syncRunning) return;
+  if (syncRunning) { syncPending = true; return; }
   syncRunning = true;
   try {
-    await autoSyncOnce(trigger);
-  } catch (e: any) {
-    await recordResult("自动同步失败：" + String(e?.message || e)).catch(() => undefined);
+    do {
+      syncPending = false;
+      try {
+        await autoSyncOnce();
+      } catch (e: any) {
+        await recordResult("自动同步失败：" + String(e?.message || e)).catch(() => undefined);
+      }
+    } while (syncPending);
   } finally {
     syncRunning = false;
   }

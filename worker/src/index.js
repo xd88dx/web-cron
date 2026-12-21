@@ -1,15 +1,17 @@
 // index.js —— web-cron Cloudflare Worker 入口
 // 架构：Cron Trigger 每分钟唤醒 -> 查 next_run_at 到期任务 -> 执行并计算下次时间
-// 存储：D1；认证：X-Auth 请求头比对 PANEL_PASSWORD（secret）
+// 存储：D1；认证：PANEL_PASSWORD（secret）登录签发 HMAC 会话 cookie，
+// API 亦接受 X-Auth 头（脚本调用）。未设 PANEL_PASSWORD 时 fail-closed（503）。
 import { computeNextRun, validateCron, fmtTs } from "./cron.js";
 import { browserHeaders } from "./headers.js";
 import { HTML } from "./ui.js";
 
 const HISTORY_KEEP = 200;
 
-// 旧库平滑迁移：tasks 缺 sort_order / jitter_minutes / "group" 列时自动补上，settings 表不存在时
-// 自动创建（列/表已存在时报错被忽略）。新装库由 schema.sql 直接建好；
-// 已有部署首个请求/第一次调度时自动完成迁移。group 是 SQL 关键字，需双引号标识。
+// 旧库平滑迁移：settings.schema_version 与代码版本一致时只做一条 SELECT 即返回
+// （Cron 每分钟唤醒多为新 isolate，旧实现每冷启动打 10 条 DDL 且未授权请求也能触发）。
+// 版本不符（全新库 / 旧库）才跑建表 + 补列，完成后写入版本号。
+const SCHEMA_VERSION = "2";
 let schemaReady = null;
 function ensureSchema(env) {
   if (!schemaReady) {
@@ -18,6 +20,11 @@ function ensureSchema(env) {
       if (!/duplicate column|already exists/i.test(String(e && e.message || e))) throw e;
     });
     schemaReady = (async () => {
+      try {
+        const r = await env.DB.prepare(
+          "SELECT value FROM settings WHERE key='schema_version'").first();
+        if (r && String(r.value) === SCHEMA_VERSION) return;
+      } catch (_) { /* settings 表尚不存在，走建表流程 */ }
       // 全新 D1 没跑 schema.sql 也能自建表
       await env.DB.batch([
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS tasks (
@@ -42,7 +49,9 @@ function ensureSchema(env) {
         env.DB.prepare("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
         env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(enabled, next_run_at)"),
         env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id DESC)"),
-        env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_history_time ON history(run_at)"),
+        // 24h 统计 COUNT+SUM(ok) 走覆盖索引 (run_at, ok)，不再逐行回表
+        env.DB.prepare("DROP INDEX IF EXISTS idx_history_time"),
+        env.DB.prepare("CREATE INDEX idx_history_time ON history(run_at, ok)"),
       ]);
       await Promise.all([
         ignoreDup(env.DB.prepare("ALTER TABLE tasks ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0").run()),
@@ -50,6 +59,10 @@ function ensureSchema(env) {
         ignoreDup(env.DB.prepare(`ALTER TABLE tasks ADD COLUMN "group" TEXT NOT NULL DEFAULT ''`).run()),
         ignoreDup(env.DB.prepare("ALTER TABLE tasks ADD COLUMN running_until INTEGER").run()),
       ]);
+      await env.DB.prepare(
+        "INSERT INTO settings(key,value) VALUES('schema_version',?) " +
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+      ).bind(SCHEMA_VERSION).run();
     })().catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
@@ -65,10 +78,11 @@ async function htmlEtag() {
   return _htmlEtag;
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
+      ...(extraHeaders || {}),
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       // 面板与 API 同源，不需要 CORS；ACAO:* 会让任意网站跨源调用
@@ -81,11 +95,62 @@ function json(data, status = 200) {
 const fail = (msg, status = 400) => json({ error: msg }, status);
 const loginFails = new Map(); // isolate 内尽力而为的登录限流
 
-function authError(req, env) {
-  if (!env.PANEL_PASSWORD) return null;
-  return req.headers.get("X-Auth") === env.PANEL_PASSWORD
-    ? null
-    : json({ error: "unauthorized" }, 401);
+// 恒定时间字符串比较（长度不同也走完全程，避免时序侧信道）
+function timingSafeEqualStr(a, b) {
+  const ea = new TextEncoder().encode(String(a));
+  const eb = new TextEncoder().encode(String(b));
+  let diff = ea.length ^ eb.length;
+  const len = Math.max(ea.length, eb.length);
+  for (let i = 0; i < len; i++) diff |= (ea[i % ea.length] || 0) ^ (eb[i % eb.length] || 0);
+  return diff === 0 && ea.length === eb.length;
+}
+
+// 会话 cookie：<expMs>.<base64url(HMAC-SHA256(PANEL_PASSWORD, expMs))>，7 天过期。
+// 密码本身不再进浏览器存储；改 PANEL_PASSWORD 即全员失效。
+const SESSION_COOKIE = "wc_session";
+const SESSION_TTL_MS = 7 * 86400000;
+
+async function sessionSign(env, exp) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env.PANEL_PASSWORD),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(exp)));
+  return btoa(String.fromCharCode(...new Uint8Array(sig)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function makeSessionCookie(env) {
+  const exp = Date.now() + SESSION_TTL_MS;
+  const value = exp + "." + await sessionSign(env, exp);
+  return SESSION_COOKIE + "=" + value +
+    "; Path=/; Max-Age=" + Math.floor(SESSION_TTL_MS / 1000) +
+    "; HttpOnly; Secure; SameSite=Lax";
+}
+
+async function validSession(req, env) {
+  const cookie = req.headers.get("cookie") || "";
+  const m = cookie.match(new RegExp("(?:^|;\\s*)" + SESSION_COOKIE + "=([^;]+)"));
+  if (!m) return false;
+  const dot = m[1].indexOf(".");
+  if (dot <= 0) return false;
+  const exp = Number(m[1].slice(0, dot));
+  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  return timingSafeEqualStr(m[1].slice(dot + 1), await sessionSign(env, exp));
+}
+
+// 未设 PANEL_PASSWORD 一律 503（fail-closed）：旧实现默认全 API 裸奔，
+// 漏设 secret 等于把开放代理 + 全部任务凭据交给全网。
+function passwordMissing(env) {
+  return !env.PANEL_PASSWORD
+    ? fail("未设置 PANEL_PASSWORD，面板已锁定。请先执行 wrangler secret put PANEL_PASSWORD 设置访问密码", 503)
+    : null;
+}
+
+async function authError(req, env) {
+  const xauth = req.headers.get("X-Auth");
+  if (xauth !== null && timingSafeEqualStr(xauth, env.PANEL_PASSWORD)) return null;
+  if (await validSession(req, env)) return null;
+  return json({ error: "unauthorized" }, 401);
 }
 
 function tz(env) {
@@ -98,9 +163,14 @@ function validate(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error("请求内容无效");
   }
-  const str = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
-  const name = str(data.name).trim();
-  const url = str(data.url).trim();
+  // 字符串字段传对象/数组直接报错，不再 String() 成 "[object Object]" 入库
+  const str = (v, field) => {
+    if (v == null) return "";
+    if (typeof v !== "string") throw new Error(field + " 必须是字符串");
+    return v;
+  };
+  const name = str(data.name, "name").trim();
+  const url = str(data.url, "url").trim();
   if (!name) throw new Error("名称不能为空");
   if (name.length > 200) throw new Error("名称过长（最多 200 字）");
   if (url.length > 2048 || !/^https?:\/\//i.test(url)) {
@@ -109,12 +179,16 @@ function validate(data) {
   try {
     if (!new URL(url).hostname) throw new Error("bad host");
   } catch (_) { throw new Error("URL 缺少有效主机名"); }
-  if (str(data.headers).length > 8192) throw new Error("请求头过长（最多 8192 字）");
-  if (str(data.body).length > 65536) throw new Error("请求体过长（最多 65536 字）");
+  const headers = str(data.headers, "headers");
+  const bodyText = str(data.body, "body");
+  const group = str(data.group, "group").trim().slice(0, 50);
+  if (headers.length > 8192) throw new Error("请求头过长（最多 8192 字）");
+  if (bodyText.length > 65536) throw new Error("请求体过长（最多 65536 字）");
+  parseHeaders(headers); // 保存时即校验，非法 JSON 头不再静默丢弃凭据
   const st = data.schedule_type === "cron" ? "cron" : "interval";
   let interval_minutes = null, cron_expr = null;
   if (st === "cron") {
-    cron_expr = String(data.cron_expr || "").trim();
+    cron_expr = str(data.cron_expr, "cron_expr").trim();
     validateCron(cron_expr);
   } else {
     interval_minutes = parseInt(data.interval_minutes, 10);
@@ -122,17 +196,15 @@ function validate(data) {
       throw new Error("间隔须在 1~525600 分钟之间");
     }
   }
-  const method = String(data.method || "GET").toUpperCase();
+  const method = (str(data.method, "method") || "GET").toUpperCase();
   if (!["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"].includes(method)) {
     throw new Error("不支持的请求方法");
   }
   const timeout_seconds = Math.min(120, Math.max(1, parseInt(data.timeout_seconds, 10) || 30));
   const retries = Math.min(5, Math.max(0, parseInt(data.retries, 10) || 0));
   const jitter_minutes = Math.min(1440, Math.max(0, parseInt(data.jitter_minutes, 10) || 0));
-    return {
-      name, group: String(data.group || "").trim().slice(0, 50), url, method,
-      headers: String(data.headers || ""),
-    body: String(data.body || ""),
+  return {
+    name, group, url, method, headers, body: bodyText,
     schedule_type: st, interval_minutes, cron_expr, jitter_minutes, timeout_seconds, retries,
   };
 }
@@ -141,12 +213,19 @@ function parseHeaders(text) {
   const s = String(text || "").trim();
   if (!s) return {};
   if (s.charAt(0) === "{") {
-    try {
-      const o = JSON.parse(s);
-      const out = {};
-      for (const k of Object.keys(o)) out[k] = String(o[k]);
-      return out;
-    } catch (_) { return {}; }
+    let o;
+    try { o = JSON.parse(s); } catch (_) { throw new Error("请求头 JSON 解析失败"); }
+    if (!o || typeof o !== "object" || Array.isArray(o)) {
+      throw new Error("请求头 JSON 必须是对象");
+    }
+    const out = {};
+    for (const k of Object.keys(o)) {
+      if (o[k] !== null && typeof o[k] === "object") {
+        throw new Error("请求头 " + k + " 的值必须是字符串");
+      }
+      out[k] = String(o[k] == null ? "" : o[k]);
+    }
+    return out;
   }
   const out = {};
   for (const line of s.split(/\r?\n/)) {
@@ -165,43 +244,83 @@ function parseHeaders(text) {
 const GIST_API = "https://api.github.com/gists";
 const GIST_FILE = "web-cron.json";
 
-async function getSetting(env, key) {
-  const r = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(key).first();
-  return r ? String(r.value || "") : "";
-}
-
-async function setSetting(env, key, value) {
-  await env.DB.prepare(
-    "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-  ).bind(key, value).run();
-}
+// Gist 配置按字段分行存 settings（gist_token / gist_id / ...），保存时只写
+// 相对快照变化的字段：旧实现整 JSON 读-改-写，同步与面板改配置并发时
+// 后写者用旧快照覆盖 baseline/token。旧版 key=gist 的整 JSON 仍可读（迁移兜底）。
+const GIST_FIELDS = ["token", "gist_id", "auto", "interval_min",
+                     "baseline_hash", "synced_at", "last_result", "last_check_at"];
 
 async function gistConfig(env) {
-  let g = {};
-  try { g = JSON.parse(await getSetting(env, "gist")) || {}; } catch (_) {}
+  const r = await env.DB.prepare(
+    "SELECT key, value FROM settings WHERE key='gist' OR key LIKE 'gist\_%' ESCAPE '\\'"
+  ).all();
+  const kv = {};
+  for (const row of r.results || []) kv[row.key] = row.value;
+  let legacy = {};
+  try { legacy = JSON.parse(kv.gist || "{}") || {}; } catch (_) {}
+  const get = (f) => (kv["gist_" + f] !== undefined ? kv["gist_" + f] : legacy[f]);
   return {
-    token: String(g.token || ""),
-    gist_id: String(g.gist_id || ""),
-    auto: g.auto ? 1 : 0,
-    interval_min: Math.min(1440, Math.max(1, parseInt(g.interval_min, 10) || 5)),
-    baseline_hash: String(g.baseline_hash || ""),
-    synced_at: Number(g.synced_at) || null,
-    last_result: String(g.last_result || ""),
-    last_check_at: Number(g.last_check_at) || 0,
+    token: String(get("token") || ""),
+    gist_id: String(get("gist_id") || ""),
+    auto: Number(get("auto")) ? 1 : 0,
+    interval_min: Math.min(1440, Math.max(1, parseInt(get("interval_min"), 10) || 5)),
+    baseline_hash: String(get("baseline_hash") || ""),
+    synced_at: Number(get("synced_at")) || null,
+    last_result: String(get("last_result") || ""),
+    last_check_at: Number(get("last_check_at")) || 0,
   };
 }
 
-async function saveGistConfig(env, cfg) {
-  await setSetting(env, "gist", JSON.stringify({
-    token: cfg.token || "", gist_id: cfg.gist_id || "",
-    auto: cfg.auto ? 1 : 0, interval_min: cfg.interval_min || 5,
-    baseline_hash: cfg.baseline_hash || "", synced_at: cfg.synced_at || 0,
-    last_result: cfg.last_result || "", last_check_at: cfg.last_check_at || 0,
-  }));
+// 只写相对 prev 快照变化的字段；prev 缺省时全写（首次迁移）
+async function saveGistConfig(env, cfg, prev) {
+  const stmts = [];
+  for (const f of GIST_FIELDS) {
+    const v = cfg[f] == null ? "" : String(cfg[f]);
+    if (prev && String(prev[f] == null ? "" : prev[f]) === v) continue;
+    stmts.push(env.DB.prepare(
+      "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind("gist_" + f, v));
+  }
+  if (stmts.length) await env.DB.batch(stmts);
 }
 
-// Gist API 单文件 content 超约 1MB 会截断并带 truncated + raw_url，必须拉全文
-async function gistFileContent(env, j, token) {
+// ------------------------------------------------------------------ 同步锁
+// 跨 isolate 互斥：settings.sync_lock = "<过期ms>:<owner>"，条件 UPSERT 原子抢占
+// （仅当现有租约已过期才覆盖）。手动 push/pull、配置保存、autoSync 共用；
+// 抢不到时手动操作回 409、autoSync 静默跳过。租约 120s 覆盖 Gist 请求超时上限。
+const SYNC_LOCK_TTL_MS = 120000;
+
+async function acquireSyncLock(env) {
+  const now = Date.now();
+  const token = (now + SYNC_LOCK_TTL_MS) + ":" + crypto.randomUUID();
+  const r = await env.DB.prepare(
+    "INSERT INTO settings(key,value) VALUES('sync_lock',?) " +
+    "ON CONFLICT(key) DO UPDATE SET value=excluded.value " +
+    "WHERE CAST(substr(settings.value,1,instr(settings.value,':')-1) AS INTEGER) < ?"
+  ).bind(token, now).run();
+  return r?.meta?.changes === 1 ? token : null;
+}
+
+async function releaseSyncLock(env, token) {
+  await env.DB.prepare("DELETE FROM settings WHERE key='sync_lock' AND value=?")
+    .bind(token).run().catch(() => {});
+}
+
+// 抢锁失败抛带 status=409 的错误；fn 抛错也释放
+async function withSyncLock(env, fn) {
+  const token = await acquireSyncLock(env);
+  if (!token) {
+    const e = new Error("同步进行中，请稍后再试");
+    e.status = 409;
+    throw e;
+  }
+  try { return await fn(); } finally { await releaseSyncLock(env, token); }
+}
+
+// Gist API 单文件 content 超约 1MB 会截断并带 truncated + raw_url，必须拉全文；
+// 全文流式限量读 8MB，超限报错（防任意大文件打爆 isolate 内存）
+const GIST_CONTENT_MAX = 8 * 1024 * 1024;
+async function gistFileContent(j, token) {
   const f = j && j.files && j.files[GIST_FILE];
   if (!f) return "";
   if (f.truncated && f.raw_url) {
@@ -209,9 +328,25 @@ async function gistFileContent(env, j, token) {
       headers: gistHeaders(token), signal: AbortSignal.timeout(15000),
     });
     if (!r.ok) throw new Error("读取 Gist 全文失败: HTTP " + r.status);
-    return await r.text();
+    if (!r.body) return "";
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "", total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > GIST_CONTENT_MAX) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Gist 备份文件过大（超过 8MB）");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
   }
-  return typeof f.content === "string" ? f.content : "";
+  const content = typeof f.content === "string" ? f.content : "";
+  if (content.length > GIST_CONTENT_MAX) throw new Error("Gist 备份文件过大（超过 8MB）");
+  return content;
 }
 
 function gistHeaders(token) {
@@ -299,7 +434,7 @@ async function gistPushCore(env, now, reason) {
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json().catch(() => ({}));
   const gist_id = String(j.id || g.gist_id || "");
-  await saveGistConfig(env, { ...g, gist_id, baseline_hash: hash, synced_at: now, last_result: reason });
+  await saveGistConfig(env, { ...g, gist_id, baseline_hash: hash, synced_at: now, last_result: reason }, g);
   return { action: g.gist_id ? "pushed" : "created", gist_id, html_url: j.html_url || "" };
 }
 
@@ -319,20 +454,24 @@ async function gistPullCore(env, now, reason) {
   }
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json().catch(() => ({}));
-  const content = await gistFileContent(env, j, g.token);
+  const content = await gistFileContent(j, g.token);
   if (!content) throw new Error("Gist 中没有找到 " + GIST_FILE);
   let d;
   try { d = JSON.parse(content); } catch (_) { throw new Error("Gist 备份内容不是合法 JSON"); }
   const tasks = Array.isArray(d.tasks) ? d.tasks : [];
   if (!tasks.length) throw new Error("Gist 备份中没有任务数据");
+  if (tasks.length > 1000) throw new Error("Gist 备份任务过多（最多 1000 个）");
   const olds = await env.DB.prepare("SELECT id,name,url FROM tasks").all();
   const used = new Set();
-  const keptIds = [];
+  const seen = new Set(); // 远端同 name+url 只取第一条，不再生成重复任务
   let imported = 0, skipped = 0;
   const stmts = [];
   for (const t of tasks) {
     let f;
     try { f = validate(t); } catch (_) { skipped++; continue; }
+    const dupKey = f.name + "\n" + f.url;
+    if (seen.has(dupKey)) { skipped++; continue; }
+    seen.add(dupKey);
     const next = computeNextRun(f, now, tz(env));
     const enabled = t.enabled === 0 ? 0 : 1;
     // 保留备份里的排序（0/缺失按 0）；不发明新值，保证拉取后指纹与 Gist 一致
@@ -344,7 +483,6 @@ async function gistPullCore(env, now, reason) {
     if (hit) {
       // 原位更新：id 与日志关联保留，配置以 Gist 为准
       used.add(hit.id);
-      keptIds.push(hit.id);
       stmts.push(env.DB.prepare(
         "UPDATE tasks SET name=?,\"group\"=?,url=?,method=?,headers=?,body=?,schedule_type=?,interval_minutes=?," +
         "cron_expr=?,jitter_minutes=?,timeout_seconds=?,retries=?,enabled=?,sort_order=?,updated_at=?,next_run_at=? WHERE id=?"
@@ -368,18 +506,20 @@ async function gistPullCore(env, now, reason) {
   }
   // 清理孤儿日志：不被任何现存任务引用的历史（含历史拉取遗留的）一次性扫掉
   stmts.push(env.DB.prepare("DELETE FROM history WHERE task_id NOT IN (SELECT id FROM tasks)"));
-  await env.DB.batch(stmts);
-  await saveGistConfig(env, { ...g, baseline_hash: await hashLikeLocal(tasks), synced_at: now, last_result: reason });
+  // 分片 batch（每片 100 条）：单 batch 语句数/总长有上限，顺序执行保证孤儿清理在最后
+  for (let i = 0; i < stmts.length; i += 100) {
+    await env.DB.batch(stmts.slice(i, i + 100));
+  }
+  await saveGistConfig(env, { ...g, baseline_hash: await hashLikeLocal(tasks), synced_at: now, last_result: reason }, g);
   return { action: "pulled", imported, skipped, gist_id: g.gist_id };
 }
 
 // ------------------------------------------------------------------ 自动同步（三方对比）
 
-let autoSyncRunning = false;
-
 async function autoSync(env, trigger) {
-  if (autoSyncRunning) return;
-  autoSyncRunning = true;
+  // 跨 isolate 租约锁：抢不到说明别的 isolate/手动操作正在同步，静默跳过本轮
+  const lockToken = await acquireSyncLock(env).catch(() => null);
+  if (!lockToken) return;
   try {
     let g = await gistConfig(env);
     if (!g.token || !g.auto) return;
@@ -389,8 +529,9 @@ async function autoSync(env, trigger) {
       if (Date.now() - g.last_check_at < intervalMs - 1500) return;
     }
     const now = Date.now();
+    const prevCheck = g;
     g = { ...g, last_check_at: now };
-    await saveGistConfig(env, g);
+    await saveGistConfig(env, g, prevCheck);
 
     if (!g.gist_id) {
       const tr = await env.DB.prepare("SELECT COUNT(*) c FROM tasks").first();
@@ -404,23 +545,23 @@ async function autoSync(env, trigger) {
         headers: gistHeaders(g.token), signal: AbortSignal.timeout(15000),
       });
     } catch (e) {
-      await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：无法访问 GitHub API：" + String((e && e.message) || e) });
+      await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：无法访问 GitHub API：" + String((e && e.message) || e)  }, g);
       return;
     }
     if (!resp.ok) {
-      await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：" + await gistError(resp) });
+      await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：" + await gistError(resp)  }, g);
       return;
     }
     const j = await resp.json().catch(() => ({}));
     let remoteTasks = null;
-    const content = await gistFileContent(env, j, g.token);
+    const content = await gistFileContent(j, g.token);
     if (content) {
       try {
         const d = JSON.parse(content);
         if (Array.isArray(d.tasks)) remoteTasks = d.tasks;
       } catch (_) {
         // 内容损坏中止本轮：旧实现按远端为空会反向推送覆盖远端
-        await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：Gist 内容不是合法 JSON，已跳过" });
+        await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：Gist 内容不是合法 JSON，已跳过"  }, g);
         return;
       }
     }
@@ -432,7 +573,7 @@ async function autoSync(env, trigger) {
     if (!base) {
       // 本机从未与该 Gist 同步过：以 Gist 为准（新机器加入轮换直接拿最新配置）
       if (remoteHash === localHash) {
-        await saveGistConfig(env, { ...g, baseline_hash: remoteHash, synced_at: now, last_result: "已建立基线" });
+        await saveGistConfig(env, { ...g, baseline_hash: remoteHash, synced_at: now, last_result: "已建立基线"  }, g);
       } else if (!remoteHash) {
         const tr = await env.DB.prepare("SELECT COUNT(*) c FROM tasks").first();
         if (Number(tr?.c || 0)) await gistPushCore(env, now, "已推送");
@@ -444,7 +585,7 @@ async function autoSync(env, trigger) {
 
     if (localHash === remoteHash) {
       if (base !== localHash) {
-        await saveGistConfig(env, { ...g, baseline_hash: localHash, synced_at: now, last_result: "已同步" });
+        await saveGistConfig(env, { ...g, baseline_hash: localHash, synced_at: now, last_result: "已同步"  }, g);
       }
       return;
     }
@@ -462,16 +603,16 @@ async function autoSync(env, trigger) {
       }
     } else {
       // 两边都改过：跳过并告警，等人工选择上传或下载
-      await saveGistConfig(env, { ...g, synced_at: now, last_result: "⚠ 冲突：本地与 Gist 都有修改，已跳过自动同步，请手动选择上传或下载" });
+      await saveGistConfig(env, { ...g, synced_at: now, last_result: "⚠ 冲突：本地与 Gist 都有修改，已跳过自动同步，请手动选择上传或下载"  }, g);
     }
   } catch (e) {
     // 自动同步失败不抛出，落状态即可
     try {
       const g = await gistConfig(env);
-      await saveGistConfig(env, { ...g, synced_at: Date.now(), last_result: "自动同步失败：" + String((e && e.message) || e) });
+      await saveGistConfig(env, { ...g, synced_at: Date.now(), last_result: "自动同步失败：" + String((e && e.message) || e)  }, g);
     } catch (_) {}
   } finally {
-    autoSyncRunning = false;
+    await releaseSyncLock(env, lockToken);
   }
 }
 
@@ -498,7 +639,7 @@ async function doHttp(task) {
       method, headers, body, signal: ctrl.signal, redirect: "follow",
     });
     status_code = r.status;
-    // 流式限量读取只保留前 256KB，防大响应把 isolate 内存打爆
+    // 只需 2000 字 snippet：读满约 8KB 即 cancel，慢速大响应不再耗满超时窗口
     if (r.body) {
       const reader = r.body.getReader();
       const decoder = new TextDecoder();
@@ -508,7 +649,7 @@ async function doHttp(task) {
         if (done) break;
         total += value.byteLength;
         text += decoder.decode(value, { stream: true });
-        if (total >= 262144) { await reader.cancel().catch(() => {}); break; }
+        if (total >= 8192) { await reader.cancel().catch(() => {}); break; }
       }
       snippet = (text + decoder.decode()).slice(0, 2000);
     }
@@ -541,6 +682,9 @@ async function executeTask(env, task, now, reschedule, leaseUntil) {
   for (let i = 0; i < attempts; i++) {
     res = await doHttp(task);
     if (res.ok) break;
+    // 4xx 是永久错误（408 超时 / 429 限流除外），重试只会重复提交非幂等请求
+    if (res.status_code >= 400 && res.status_code < 500 &&
+        res.status_code !== 408 && res.status_code !== 429) break;
     if (i < attempts - 1) await sleep(Math.min(5000, 2 ** i * 1000));
   }
   // next 按完成时刻算：长执行后不会落在过去时间导致下一分钟追赶连跑
@@ -552,24 +696,29 @@ async function executeTask(env, task, now, reschedule, leaseUntil) {
       "SELECT ?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM tasks WHERE id=?)"
     ).bind(task.id, task.name, now, res.ok ? 1 : 0, res.status_code,
            res.duration_ms, res.error, res.snippet, task.id),
+    // last_* / 计数 / next_run_at / 租约释放合并为一条 UPDATE（旧实现 3 条改同一行）。
+    // next_run_at 仅在 reschedule 且配置未被并发编辑（updated_at 未变）且仍启用时写回；
+    // 租约仅在仍是自己认领的值时释放。
     env.DB.prepare(
       "UPDATE tasks SET last_run_at=?,last_ok=?,last_status_code=?,last_duration_ms=?,last_error=?," +
-      "success_count=success_count+?,fail_count=fail_count+? WHERE id=?"
+      "success_count=success_count+?,fail_count=fail_count+?," +
+      "next_run_at=CASE WHEN ?=1 AND enabled=1 AND updated_at IS ? THEN ? ELSE next_run_at END," +
+      "running_until=CASE WHEN running_until IS ? THEN NULL ELSE running_until END " +
+      "WHERE id=?"
     ).bind(now, res.ok ? 1 : 0, res.status_code, res.duration_ms, res.error,
-           res.ok ? 1 : 0, res.ok ? 0 : 1, task.id),
-    // next_run_at 只在配置未被并发编辑（updated_at 未变）且仍启用时写回，
-    // 否则保留编辑算出的新调度，不被旧快照覆盖
-    ...(reschedule ? [env.DB.prepare(
-      "UPDATE tasks SET next_run_at=? WHERE id=? AND enabled=1 AND updated_at IS ?"
-    ).bind(next, task.id, task.updated_at ?? null)] : []),
-    ...(leaseUntil ? [env.DB.prepare(
-      "UPDATE tasks SET running_until=NULL WHERE id=? AND running_until=?"
-    ).bind(task.id, leaseUntil)] : []),
-    env.DB.prepare(
+           res.ok ? 1 : 0, res.ok ? 0 : 1,
+           reschedule ? 1 : 0, task.updated_at ?? null, next,
+           leaseUntil ?? null, task.id),
+  ];
+  // 历史修剪降频：计数每满 20 次才扫一遍删超限（其余执行省一条子查询语句；
+  // 代价是历史最多暂时超限 19 条，下个 20 倍数时清掉）
+  const runCount = (Number(task.success_count) || 0) + (Number(task.fail_count) || 0) + 1;
+  if (runCount % 20 === 0) {
+    stmts.push(env.DB.prepare(
       "DELETE FROM history WHERE task_id=? AND id NOT IN " +
       "(SELECT id FROM history WHERE task_id=? ORDER BY id DESC LIMIT ?)"
-    ).bind(task.id, task.id, HISTORY_KEEP),
-  ];
+    ).bind(task.id, task.id, HISTORY_KEEP));
+  }
   await env.DB.batch(stmts);
   return res;
 }
@@ -579,27 +728,36 @@ async function runDue(env, now) {
     "SELECT * FROM tasks WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at ASC LIMIT 50"
   ).bind(now).all();
   const due = r.results || [];
+  // 子请求预算认领：免费版每 invocation 50 子请求。按每任务成本
+  // （fetch 1+retries + D1 认领/写回约 3）估算，只认领预算内数量，
+  // 其余保持到期状态下分钟继续——旧实现全认领后超限任务被记失败且本轮被吞。
+  const BUDGET = 40;
+  const selected = [];
+  let spent = 0;
+  for (const t of due) {
+    const cost = 1 + Math.min(5, Math.max(0, Number(t.retries) || 0)) + 3;
+    if (selected.length && spent + cost > BUDGET) break;
+    selected.push(t);
+    spent += cost;
+  }
   // 先占坑：执行 HTTP 之前先推进 next_run_at，避免任务耗时接近 1 分钟时被
   // 下一个 Cron Trigger 重复捞起（与完整版 scheduler.ts 的策略一致）。
-  // 开了随机加时的任务两次计算各自重新随机（先占坑值随后被 executeTask 覆盖），
-  // 但都落在「固定下次时间 + [0,N) 分钟」内且必然大于 now，防重复语义不变。
   // 原子认领：WHERE 比对 SELECT 时的 next_run_at 原值 + enabled + 租约空闲，
   // 逐条看 changes，只执行认领成功的。两个 scheduled 重叠、或任务刚被
   // 暂停/删除/改期/手动执行占用时，认领失败的那份不会重复执行。
   const claimed = [];
-  if (due.length) {
-    const results = await env.DB.batch(due.map((t) => env.DB.prepare(
+  if (selected.length) {
+    const results = await env.DB.batch(selected.map((t) => env.DB.prepare(
       "UPDATE tasks SET next_run_at=?,running_until=? WHERE id=? AND enabled=1 " +
       "AND next_run_at=? AND (running_until IS NULL OR running_until<?)"
     ).bind(computeNextRun(t, now, tz(env)), now + leaseMs(t), t.id, t.next_run_at, now)));
-    due.forEach((t, i) => {
+    selected.forEach((t, i) => {
       if (results?.[i]?.meta?.changes === 1) {
         claimed.push({ task: t, leaseUntil: now + leaseMs(t) });
       }
     });
   }
-  // 并发执行但限 10 路：免费版每 invocation 子请求上限 50，
-  // 50 个任务全并发+重试必然超限；分批跑，未认领的下分钟继续。
+  // 并发执行限 10 路，避免同分钟任务的 fetch 峰值打满连接
   for (let i = 0; i < claimed.length; i += 10) {
     await Promise.allSettled(claimed.slice(i, i + 10).map(async ({ task: t, leaseUntil }) => {
       try {
@@ -617,12 +775,25 @@ async function runDue(env, now) {
 // --------------------------------------------------------------------------- API
 
 async function handleApi(req, env, url, ctx) {
-  await ensureSchema(env);
   const p = url.pathname;
   const method = req.method;
+  // fail-closed：未设密码时全部 API（含 login/logout）503，面板 HTML 仍可打开看提示
+  const missing = passwordMissing(env);
+  if (missing) return missing;
+  // 请求体体积预检：import 10MB、其余 1MB（Content-Length 先行拦截，
+  // body() 再按实际文本长度兜底 chunked 无长度的情况）
+  const bodyLimit = p === "/api/import" ? 10 * 1024 * 1024 : 1024 * 1024;
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > bodyLimit) return fail("请求体过大", 413);
   const body = async () => {
+    const text = await req.text().catch(() => "");
+    if (text.length > bodyLimit) {
+      const e = new Error("请求体过大");
+      e.status = 413;
+      throw e;
+    }
     try {
-      const d = await req.json();
+      const d = JSON.parse(text || "{}");
       return d && typeof d === "object" && !Array.isArray(d) ? d : {};
     } catch (_) { return {}; }
   };
@@ -632,30 +803,46 @@ async function handleApi(req, env, url, ctx) {
     try { ctx.waitUntil(autoSync(env, "mutation").catch(() => {})); } catch (_) {}
   };
 
+  // 登录/登出不碰 D1：未授权请求不触发建表 DDL
   if (p === "/api/login" && method === "POST") {
     const ip = req.headers.get("cf-connecting-ip") || "unknown";
+    const nowMs = Date.now();
+    // 逐条清理过期记录；超上限删最旧，不再整表 clear（旧实现可被刷重置限流）
+    for (const [k, v] of loginFails) if (v.until <= nowMs) loginFails.delete(k);
+    while (loginFails.size > 1000) loginFails.delete(loginFails.keys().next().value);
     const rec = loginFails.get(ip);
-    if (rec && rec.until > Date.now() && rec.n >= 10) {
+    if (rec && rec.n >= 10) {
       return fail("登录失败次数过多，请 5 分钟后再试", 429);
     }
     const d = await body();
-    if (String(d.password || "") === env.PANEL_PASSWORD) {
+    if (timingSafeEqualStr(String(d.password || ""), env.PANEL_PASSWORD)) {
       loginFails.delete(ip);
-      return json({ ok: true });
+      return json({ ok: true }, 200, { "set-cookie": await makeSessionCookie(env) });
     }
-    const cur = rec && rec.until > Date.now() ? rec : { n: 0, until: Date.now() + 300000 };
+    const cur = rec || { n: 0, until: nowMs + 300000 };
     cur.n += 1;
-    if (loginFails.size > 1000) loginFails.clear();
     loginFails.set(ip, cur);
     return fail("密码错误", 401);
   }
 
-  const auth = authError(req, env);
+  if (p === "/api/logout" && method === "POST") {
+    return json({ ok: true }, 200, {
+      "set-cookie": SESSION_COOKIE + "=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+    });
+  }
+
+  const auth = await authError(req, env);
   if (auth) return auth;
+  await ensureSchema(env);
 
   if (p === "/api/tasks" && method === "GET") {
     const [tr, st24] = await Promise.all([
-      env.DB.prepare("SELECT * FROM tasks ORDER BY sort_order ASC, id ASC").all(),
+      // 列表只回展示字段：headers/body（含凭据）不随 15 秒轮询常态下发，编辑时按 id 单查
+      env.DB.prepare(
+        "SELECT id,name,\"group\",url,method,schedule_type,interval_minutes,cron_expr," +
+        "jitter_minutes,timeout_seconds,retries,enabled,sort_order,next_run_at," +
+        "last_run_at,last_ok,last_status_code,last_duration_ms,last_error " +
+        "FROM tasks ORDER BY sort_order ASC, id ASC").all(),
       env.DB.prepare("SELECT COUNT(*) c, COALESCE(SUM(ok),0) s FROM history WHERE run_at>=?")
         .bind(Date.now() - 86400000).first(),
     ]);
@@ -672,13 +859,13 @@ async function handleApi(req, env, url, ctx) {
         runs24: n24,
         rate24: n24 ? Math.round((Number(st24?.s || 0) * 1000) / n24) / 10 : null,
       },
-      auth_required: Boolean(env.PANEL_PASSWORD), timezone: tz(env),
+      auth_required: true, timezone: tz(env),
     });
   }
 
   if (p === "/api/tasks" && method === "POST") {
     let f;
-    try { f = validate(await body()); } catch (e) { return fail(e.message); }
+    try { f = validate(await body()); } catch (e) { return fail(e.message, e.status || 400); }
     const now = Date.now();
     const next = computeNextRun(f, now, tz(env));
     const cnt = await env.DB.prepare("SELECT COUNT(*) c FROM tasks").first();
@@ -687,7 +874,7 @@ async function handleApi(req, env, url, ctx) {
     const ins = await env.DB.prepare(
       "INSERT INTO tasks(name,\"group\",url,method,headers,body,schedule_type,interval_minutes,cron_expr," +
       "jitter_minutes,timeout_seconds,retries,enabled,sort_order,created_at,updated_at,next_run_at) " +
-      "SELECT ?,?,?,?,?,?,?,?,?,?,?,1,COALESCE(MAX(sort_order),0)+1,?,?,? FROM tasks"
+      "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,1,COALESCE(MAX(sort_order),0)+1,?,?,? FROM tasks"
     ).bind(f.name, f.group, f.url, f.method, f.headers, f.body, f.schedule_type,
            f.interval_minutes, f.cron_expr, f.jitter_minutes, f.timeout_seconds, f.retries,
            now, now, next).run();
@@ -700,8 +887,8 @@ async function handleApi(req, env, url, ctx) {
   if (p === "/api/tasks/batch-group" && method === "POST") {
     const d = await body();
     const ids = Array.isArray(d.ids) ? d.ids : [];
-    if (!ids.length || ids.some((x) => !Number.isInteger(x))) {
-      return fail("ids 必须是非空的任务 id 数组");
+    if (!ids.length || ids.length > 1000 || ids.some((x) => !Number.isInteger(x))) {
+      return fail("ids 必须是非空的任务 id 数组（最多 1000 个）");
     }
     const group = String(d.group ?? "").trim().slice(0, 50);
     // D1 单查询绑定参数上限 100，分片执行
@@ -721,8 +908,8 @@ async function handleApi(req, env, url, ctx) {
   if (p === "/api/tasks/reorder" && method === "POST") {
     const d = await body();
     const ids = Array.isArray(d.ids) ? d.ids : [];
-    if (!ids.length || ids.some((x) => !Number.isInteger(x))) {
-      return fail("ids 必须是非空的任务 id 数组");
+    if (!ids.length || ids.length > 1000 || ids.some((x) => !Number.isInteger(x))) {
+      return fail("ids 必须是非空的任务 id 数组（最多 1000 个）");
     }
     const tr = await env.DB.prepare("SELECT id FROM tasks").all();
     const have = (tr.results || []).map((r) => Number(r.id));
@@ -731,9 +918,12 @@ async function handleApi(req, env, url, ctx) {
         ids.some((id) => !haveSet.has(id))) {
       return fail("ids 必须恰好包含全部任务 id");
     }
-    await env.DB.batch(ids.map((id, i) =>
-      env.DB.prepare("UPDATE tasks SET sort_order=?,updated_at=? WHERE id=?")
-        .bind(i + 1, Date.now(), id)));
+    // 排序不触碰 updated_at（否则执行中任务的 next_run_at 写回守卫被误伤）；分片 batch
+    const stmts = ids.map((id, i) =>
+      env.DB.prepare("UPDATE tasks SET sort_order=? WHERE id=?").bind(i + 1, id));
+    for (let i = 0; i < stmts.length; i += 100) {
+      await env.DB.batch(stmts.slice(i, i + 100));
+    }
     syncLater();
     return json({ ok: true });
   }
@@ -744,9 +934,14 @@ async function handleApi(req, env, url, ctx) {
     const task = await env.DB.prepare("SELECT * FROM tasks WHERE id=?").bind(id).first();
     if (!task) return fail("任务不存在", 404);
 
+    if (p === "/api/tasks/" + id && method === "GET") {
+      const { running_until, ...detail } = task;
+      return json({ task: detail, timezone: tz(env) });
+    }
+
     if (p === "/api/tasks/" + id && method === "PUT") {
       let f;
-      try { f = validate(await body()); } catch (e) { return fail(e.message); }
+      try { f = validate(await body()); } catch (e) { return fail(e.message, e.status || 400); }
       const now = Date.now();
       const next = computeNextRun(f, now, tz(env));
       const r = await env.DB.prepare(
@@ -776,8 +971,8 @@ async function handleApi(req, env, url, ctx) {
         const enabled = cur.enabled ? 0 : 1;
         const next = enabled ? computeNextRun(cur, Date.now(), tz(env)) : null;
         const r = await env.DB.prepare(
-          "UPDATE tasks SET enabled=?,next_run_at=? WHERE id=? AND enabled=?"
-        ).bind(enabled, next, id, cur.enabled).run();
+          "UPDATE tasks SET enabled=?,next_run_at=?,updated_at=? WHERE id=? AND enabled=?"
+        ).bind(enabled, next, Date.now(), id, cur.enabled).run();
         if (r?.meta?.changes === 1) {
           syncLater();
           return json({ ok: true, enabled });
@@ -834,7 +1029,7 @@ async function handleApi(req, env, url, ctx) {
   }
 
   if (p === "/api/export" && method === "GET") {
-    const r = await env.DB.prepare("SELECT * FROM tasks ORDER BY id").all();
+    const r = await env.DB.prepare("SELECT * FROM tasks ORDER BY sort_order ASC, id ASC").all();
     return json({ app: "web-cron-worker", version: 1, exported_at: Date.now(),
                   tasks: r.results || [] });
   }
@@ -846,13 +1041,22 @@ async function handleApi(req, env, url, ctx) {
     if (tasks.length > 1000) return fail("导入任务过多（最多 1000 个）");
     let imported = 0, skipped = 0;
     const existing = await env.DB.prepare("SELECT name,url FROM tasks").all();
+    const existingCount = (existing.results || []).length;
+    if (existingCount >= 1000) return fail("任务数量已达上限（1000）");
     const seen = new Set((existing.results || []).map((t) => t.name + "\n" + t.url));
+    // 按备份内 sort_order 排序后依次续排，导出再导入不乱序（无 sort_order 的排最后、保持原序）
+    const ordered = tasks.map((t, i) => [t, i]).sort((a, b) => {
+      const sa = Number(a[0] && a[0].sort_order) > 0 ? Number(a[0].sort_order) : Infinity;
+      const sb = Number(b[0] && b[0].sort_order) > 0 ? Number(b[0].sort_order) : Infinity;
+      return sa - sb || a[1] - b[1];
+    }).map((x) => x[0]);
     const mr = await env.DB.prepare("SELECT COALESCE(MAX(sort_order),0) m FROM tasks").first();
     let so = Number(mr?.m || 0);
     // 先全部校验组装、再一次 batch 写入：旧实现逐条 await INSERT，
     // 导入几十个任务就是几十次 D1 往返，面板长时间无响应。
     const stmts = [];
-    for (const t of tasks) {
+    for (const t of ordered) {
+      if (existingCount + imported >= 1000) { skipped++; continue; } // 导入后总数不超上限
       let f;
       try { f = validate(t); } catch (_) { skipped++; continue; }
       const key = f.name + "\n" + f.url;
@@ -870,7 +1074,9 @@ async function handleApi(req, env, url, ctx) {
              enabled, so, now, now, next));
       imported++;
     }
-    if (stmts.length) await env.DB.batch(stmts);
+    for (let i = 0; i < stmts.length; i += 100) {
+      await env.DB.batch(stmts.slice(i, i + 100));
+    }
     syncLater();
     return json({ ok: true, imported, skipped });
   }
@@ -892,6 +1098,7 @@ async function handleApi(req, env, url, ctx) {
   if (p === "/api/gist" && method === "PUT") {
     const d = await body();
     const g = await gistConfig(env);
+    const prevGist = { ...g };
     const newToken = String(d.token ?? "").trim();
     if (newToken) g.token = newToken; // 留空 = 不修改已保存的 Token
     const newGistId = String(d.gist_id != null ? d.gist_id : g.gist_id).trim();
@@ -901,26 +1108,30 @@ async function handleApi(req, env, url, ctx) {
     if (d.interval_min !== undefined) {
       g.interval_min = Math.min(1440, Math.max(1, parseInt(d.interval_min, 10) || 5));
     }
-    await saveGistConfig(env, g);
+    try {
+      await withSyncLock(env, () => saveGistConfig(env, g, prevGist));
+    } catch (e) {
+      return fail(String((e && e.message) || e), e.status || 502);
+    }
     return json({ ok: true });
   }
 
   if (p === "/api/gist/push" && method === "POST") {
     try {
-      const r = await gistPushCore(env, Date.now(), "手动上传");
+      const r = await withSyncLock(env, () => gistPushCore(env, Date.now(), "手动上传"));
       return json({ ok: true, created: r.action === "created", gist_id: r.gist_id, html_url: r.html_url || "" });
     } catch (e) {
-      return fail(String((e && e.message) || e), 502);
+      return fail(String((e && e.message) || e), e.status || 502);
     }
   }
 
   // 下载：用 Gist 备份覆盖本地任务。本地执行历史保留，D1 自增 id 续号，不与旧日志混淆
   if (p === "/api/gist/pull" && method === "POST") {
     try {
-      const r = await gistPullCore(env, Date.now(), "手动下载恢复");
+      const r = await withSyncLock(env, () => gistPullCore(env, Date.now(), "手动下载恢复"));
       return json({ ok: true, imported: r.imported || 0, skipped: r.skipped || 0 });
     } catch (e) {
-      return fail(String((e && e.message) || e), 502);
+      return fail(String((e && e.message) || e), e.status || 502);
     }
   }
 
@@ -940,6 +1151,15 @@ export default {
       const headers = {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-cache", etag,
+        // 面板页安全头（旧实现只有 API 有）：防 iframe 嵌套点击劫持与 MIME 嗅探；
+        // CSP 允许内嵌脚本/样式（面板单文件），其余一律同源
+        "content-security-policy":
+          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+          "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; " +
+          "base-uri 'none'; form-action 'self'",
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
       };
       if (request.headers.get("if-none-match") === etag) {
         return new Response(null, { status: 304, headers });
@@ -950,15 +1170,21 @@ export default {
     try {
       return await handleApi(request, env, url, ctx);
     } catch (e) {
+      // 内部错误细节只进日志，不回显 D1/SQL message 给客户端
       console.error("api error:", String(e && e.stack || e));
-      return fail("服务器内部错误: " + String((e && e.message) || e), 500);
+      return fail("服务器内部错误", e && e.status ? e.status : 500);
     }
   },
 
   async scheduled(event, env, ctx) {
+    // runDue 与 autoSync 并行：旧实现串行，长批次执行会饿死自动同步
     ctx.waitUntil(ensureSchema(env)
-      .then(() => runDue(env, Date.now()))
-      .then(() => autoSync(env, "timer"))
+      .then(() => Promise.allSettled([runDue(env, Date.now()), autoSync(env, "timer")]))
+      .then((results) => {
+        for (const r of results) {
+          if (r.status === "rejected") console.error("scheduled error:", String(r.reason));
+        }
+      })
       .catch((e) => console.error("scheduled error:", String(e))));
   },
 };

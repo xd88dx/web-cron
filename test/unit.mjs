@@ -411,4 +411,15 @@ t("stripSurroundingQuotes：引号不配对或首尾不同型时不剥", () => {
   assert.equal(stripSurroundingQuotes("echo hi'"), "echo hi'");
 });
 
+
+t("cron 日/星期都受限取 OR（标准 cron 语义）", () => {
+  // 2026-12-21 周一非 1 号; 2027-01-01 周五是 1 号（上海 00:00 = 前日 16:00Z）
+  assert.equal(cronMatches("0 0 1 * 1", new Date("2026-12-20T16:00:00Z"), "Asia/Shanghai"), true);
+  assert.equal(cronMatches("0 0 1 * 1", new Date("2026-12-31T16:00:00Z"), "Asia/Shanghai"), true);
+  assert.equal(cronMatches("0 0 1 * 1", new Date("2026-12-22T16:00:00Z"), "Asia/Shanghai"), false);
+  const next = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 1 * 1" },
+    Date.parse("2026-12-21T00:00:00Z"), "Asia/Shanghai");
+  assert.equal(fmtTs(next, "Asia/Shanghai"), "2026-12-28 00:00:00");
+});
+
 console.log("\n通过 " + pass + " 项" + (process.exitCode ? "（有失败）" : "，全部通过"));

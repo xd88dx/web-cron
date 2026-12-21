@@ -66,24 +66,27 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
   const t0 = performance.now();
   const conn = new Client();
   let timedOut = false;
-  // 总超时：连接 + 认证 + 命令执行全程共享（与 ConnectTimeout 语义对齐）
-  let rejectExec: ((e: Error) => void) | null = null;
+  // 总超时：连接 + 认证 + 命令执行全程共享（与 ConnectTimeout 语义对齐）。
+  // 统一 reject：连接阶段与执行阶段共用同一个落定通道，超时无条件 reject——
+  // 旧实现定时器只 reject 执行 Promise，连接阶段 destroy 只触发 close 不触发
+  // error、close 处理又因 timedOut 被忽略，连接 Promise 永不落定、任务永久 running。
+  let rejectPending: ((e: Error) => void) | null = null;
   const timer = setTimeout(() => {
     timedOut = true;
     r.error = "timeout";
-    // 强制销毁连接并让等待中的 Promise 落定：只 conn.end() 时对端不关
-    // channel 会让 doSsh 永不返回，任务永久卡在 running。
     try { (conn as any).destroy?.(); } catch { /* noop */ }
     try { conn.end(); } catch { /* noop */ }
-    if (rejectExec) rejectExec(new Error("timeout"));
+    if (rejectPending) rejectPending(new Error("timeout"));
   }, timeoutMs);
   conn.on("error", () => { /* 常驻监听，防 ready 后二次 error 崩进程 */ });
   try {
     const auth = resolveSshAuth(task, keys);
     await new Promise<void>((resolve, reject) => {
-      conn.once("ready", () => resolve());
+      rejectPending = reject;
+      conn.once("ready", () => { rejectPending = null; resolve(); });
       conn.once("error", (e) => reject(e));
-      conn.once("close", () => { if (!timedOut) reject(new Error("连接被对端关闭")); });
+      // close 无条件落定（已 resolve 时 reject 无效）；超时场景由定时器先 reject
+      conn.once("close", () => reject(new Error(timedOut ? "timeout" : "连接被对端关闭")));
       conn.connect({
         host: task.ssh_host,
         port: task.ssh_port,
@@ -98,19 +101,28 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
     });
     const res = await new Promise<{ code: number | null; out: string; err: string }>(
       (resolve, reject) => {
-        rejectExec = reject;
+        rejectPending = reject;
         const clean = stripSurroundingQuotes(task.ssh_command);
         const cmd = task.ssh_random_noop ? decorateSshCommand(clean) : clean;
         if (task.ssh_random_noop) r.note = "SSH 命令（已随机附加 no-op 前缀）";
         conn.exec(cmd, (err, stream) => {
           if (err) { reject(err); return; }
           let out = "", errBuf = "";
-          stream.on("data", (c: Buffer) => { if (out.length < 8000) out += c.toString("utf8"); });
+          // 输出洪泛防护：先按剩余预算截断 chunk 再 toString，超限后丢弃不拼接
+          const append = (c: Buffer) => {
+            const room = 8000 - out.length;
+            if (room > 0) out += c.subarray(0, room * 3).toString("utf8").slice(0, room);
+          };
+          stream.on("data", append);
           stream.stderr?.on("data", (c: Buffer) => {
-            if (out.length < 8000) out += c.toString("utf8");
-            if (errBuf.length < 1000) errBuf += c.toString("utf8");
+            append(c);
+            const room = 1000 - errBuf.length;
+            if (room > 0) errBuf += c.subarray(0, room * 3).toString("utf8").slice(0, room);
           });
-          stream.on("close", (code: number | null) => resolve({ code, out, err: errBuf }));
+          stream.on("close", (code: number | null) => {
+            rejectPending = null;
+            resolve({ code, out, err: errBuf });
+          });
         });
       },
     );

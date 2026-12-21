@@ -1,6 +1,6 @@
 name = "web-cron"
 main = "src/index.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2025-09-01"
 
 # Cron Trigger 固定每分钟唤醒一次；任务级「间隔 / cron 表达式」由 Worker 按 next_run_at 判定
 [triggers]
@@ -14,4 +14,9 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 [vars]
 # 任务 cron 表达式的判定时区（间隔任务与时区无关）
 APP_TIMEZONE = "Asia/Shanghai"
-# PANEL_PASSWORD 请用 `wrangler secret put PANEL_PASSWORD` 设置，不要写在这里
+# PANEL_PASSWORD 必须用 `wrangler secret put PANEL_PASSWORD` 设置，不要写在这里；
+# 未设置时全部 API 返回 503（fail-closed），面板不可用
+
+# Workers Logs 可观测性：scheduled/API 异常 console.error 可在 Dashboard 查看
+[observability]
+enabled = true

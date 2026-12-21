@@ -5,3 +5,5 @@ web-cron.db-journal
 cronweb.db
 .env
 .dev.vars
+web-cron.db-wal
+web-cron.db-shm

@@ -665,30 +665,36 @@ async function saveReorder(ids){
 })();
 
 let editSeq = 0;
+function fillEditForm(t){
+document.getElementById('fName').value = t.name || '';
+document.getElementById('fGroup').value = t.group || '';
+refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
+document.getElementById('fUrl').value = t.url || '';
+document.getElementById('fMethod').value = t.method || 'GET';
+document.getElementById('fTimeout').value = t.timeout_seconds ?? 30;
+document.getElementById('fRetries').value = t.retries ?? 0;
+document.getElementById('fStype').value = t.schedule_type || 'interval';
+document.getElementById('fInterval').value = t.interval_minutes ?? 5;
+document.getElementById('fJitter').value = t.jitter_minutes ?? 0;
+document.getElementById('fCron').value = t.cron_expr || '';
+document.getElementById('fHeaders').value = t.headers || '';
+document.getElementById('fBody').value = t.body || '';
+document.getElementById('fStype').dispatchEvent(new Event('change'));
+}
 function openEdit(id){
   editingId = id;
   const seq = ++editSeq;  // 竞态守卫：快速切换编辑对象时旧响应不串表单
   document.getElementById('editErr').textContent = '';
   document.getElementById('editTitle').textContent = id ? '编辑任务' : '新建任务';
-  // 列表已瘦身（不含 headers/body），编辑时按 id 拉详情
-  const ready = id ? api('/api/tasks/' + id).then(r => r.task) : Promise.resolve({});
-  ready.then(t=>{
-    if (seq !== editSeq) return;
-    document.getElementById('fName').value = t.name || '';
-    document.getElementById('fGroup').value = t.group || '';
-    refreshGroupCombo(LASTDATA ? LASTDATA.tasks : []);
-    document.getElementById('fUrl').value = t.url || '';
-    document.getElementById('fMethod').value = t.method || 'GET';
-    document.getElementById('fTimeout').value = t.timeout_seconds ?? 30;
-    document.getElementById('fRetries').value = t.retries ?? 0;
-    document.getElementById('fStype').value = t.schedule_type || 'interval';
-    document.getElementById('fInterval').value = t.interval_minutes ?? 5;
-    document.getElementById('fJitter').value = t.jitter_minutes ?? 0;
-    document.getElementById('fCron').value = t.cron_expr || '';
-    document.getElementById('fHeaders').value = t.headers || '';
-    document.getElementById('fBody').value = t.body || '';
-    document.getElementById('fStype').dispatchEvent(new Event('change'));
-    document.getElementById('editOverlay').classList.add('show');
+  // 先用列表数据占位立即打开，详情回来再补——等详情才显示会显得点击没反应
+  const cached = id && LASTDATA ? (LASTDATA.tasks.find(x=>x.id===id) || {}) : {};
+  fillEditForm(cached);
+  document.getElementById('editOverlay').classList.add('show');
+  editSnapshot = formSnapshot();
+  if (!id) return;
+  api('/api/tasks/' + id).then(r=>{
+    if (seq !== editSeq || editingId !== id) return;
+    fillEditForm(r.task || {});
     editSnapshot = formSnapshot();
   }).catch(e=>{ if (seq === editSeq) toast('加载任务详情失败: ' + e.message); });
 }

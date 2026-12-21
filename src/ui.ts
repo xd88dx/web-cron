@@ -896,43 +896,48 @@ async function saveReorder(ids){
 })();
 function taskById(id){ return TASKS.find(function(t){return t.id===id;}) || {}; }
 var editSeq=0;
+function fillEditForm(t){
+$('fName').value=t.name||''; $('fGroup').value=t.group||''; refreshGroupCombo(); $('fUrl').value=t.url||''; $('fMethod').value=t.method||'GET';
+$('fTimeout').value=t.timeout_seconds==null?30:t.timeout_seconds;
+$('fRetries').value=t.retries==null?0:t.retries;
+$('fStype').value=t.schedule_type||'interval';
+$('fInterval').value=t.interval_minutes==null?5:t.interval_minutes;
+$('fJitter').value=t.jitter_minutes==null?0:t.jitter_minutes;
+$('fCron').value=t.cron_expr||''; $('fHeaders').value=t.headers||''; $('fBody').value=t.body||'';
+$('fMode').value=t.mode||'http';
+$('fSshHost').value=t.ssh_host||'';
+$('fSshPort').value=t.ssh_port==null?22:t.ssh_port;
+$('fSshUser').value=t.ssh_user||'';
+$('fSshCommand').value=t.ssh_command||'';
+$('fSshRandom').checked=!!t.ssh_random_noop;
+$('fSshAuth').value=t.ssh_auth||'password';
+$('fSshPassword').value=t.ssh_password||'';
+fillSshKeySelect(t.ssh_key_name||'');
+$('fWaitUntil').value=t.browser_wait_until||'domcontentloaded';
+$('fWaitSelector').value=t.browser_wait_selector||'';
+$('fAssert').value=t.browser_assert||'';
+$('fDwell').value=t.browser_dwell_ms==null?0:t.browser_dwell_ms;
+$('fProxy').value=t.browser_proxy||''; $('fUa').value=t.browser_ua||'';
+$('fScreenshot').checked=!!t.browser_screenshot;
+$('fFallback').checked=!!t.http_fallback_browser;
+$('fStype').dispatchEvent(new Event('change'));
+onModeChange();
+}
 async function openEdit(id){
   var seq=++editSeq;
   editingId=id; $('editErr').textContent=''; $('editTitle').textContent=id?'编辑任务':'新建任务';
-  var t={};
-  if(id){
-    // 列表接口只回展示字段，编辑详情（含凭据字段）按 id 单查
-    try{ t=(await api('/api/tasks/'+id)).task || {}; }
-    catch(e){ if(seq===editSeq) toast('读取任务失败: '+e.message); return; }
-    if(seq!==editSeq) return; // 快速切换编辑对象时旧响应不串表单
-  }
-  $('fName').value=t.name||''; $('fGroup').value=t.group||''; refreshGroupCombo(); $('fUrl').value=t.url||''; $('fMethod').value=t.method||'GET';
-  $('fTimeout').value=t.timeout_seconds==null?30:t.timeout_seconds;
-  $('fRetries').value=t.retries==null?0:t.retries;
-  $('fStype').value=t.schedule_type||'interval';
-  $('fInterval').value=t.interval_minutes==null?5:t.interval_minutes;
-  $('fJitter').value=t.jitter_minutes==null?0:t.jitter_minutes;
-  $('fCron').value=t.cron_expr||''; $('fHeaders').value=t.headers||''; $('fBody').value=t.body||'';
-  $('fMode').value=t.mode||'http';
-  $('fSshHost').value=t.ssh_host||'';
-  $('fSshPort').value=t.ssh_port==null?22:t.ssh_port;
-  $('fSshUser').value=t.ssh_user||'';
-  $('fSshCommand').value=t.ssh_command||'';
-  $('fSshRandom').checked=!!t.ssh_random_noop;
-  $('fSshAuth').value=t.ssh_auth||'password';
-  $('fSshPassword').value=t.ssh_password||'';
-  fillSshKeySelect(t.ssh_key_name||'');
-  $('fWaitUntil').value=t.browser_wait_until||'domcontentloaded';
-  $('fWaitSelector').value=t.browser_wait_selector||'';
-  $('fAssert').value=t.browser_assert||'';
-  $('fDwell').value=t.browser_dwell_ms==null?0:t.browser_dwell_ms;
-  $('fProxy').value=t.browser_proxy||''; $('fUa').value=t.browser_ua||'';
-  $('fScreenshot').checked=!!t.browser_screenshot;
-  $('fFallback').checked=!!t.http_fallback_browser;
-  $('fStype').dispatchEvent(new Event('change'));
-  onModeChange();
+  // 先用列表数据占位立即打开弹窗，详情（含凭据字段）回来再补——
+  // 旧实现等详情请求完成才显示，网络/服务稍慢点击就像没反应
+  fillEditForm(id ? taskById(id) : {});
   $('editOverlay').classList.add('show');
   editSnapshot = formSnapshot();
+  if(!id) return;
+  try{
+    var t=(await api('/api/tasks/'+id)).task || {};
+    if(seq!==editSeq || editingId!==id) return; // 快速切换编辑对象时旧响应不串表单
+    fillEditForm(t);
+    editSnapshot = formSnapshot();
+  }catch(e){ if(seq===editSeq) toast('读取任务详情失败: '+e.message); }
 }
 // 编辑弹窗：有未保存改动时，点遮罩 / Esc / 取消 都先二次确认，避免误关丢输入。
 var editSnapshot = null;

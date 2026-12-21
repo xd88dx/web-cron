@@ -98,12 +98,117 @@ td .muted{margin-top:3px}
 #taskBody tr.dragging{opacity:.4}
 #taskBody tr.drop-before td{box-shadow:inset 0 2px 0 var(--blue)}
 #taskBody tr.drop-after td{box-shadow:inset 0 -2px 0 var(--blue)}
+button:disabled{opacity:.55;cursor:wait}
+button.spin svg{animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.badge.running{background:#eff6ff;color:#1d4ed8}
+/* 窄屏：表格横向滚动而不是被 panel 的 overflow:hidden 裁掉操作列 */
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-wrap table{min-width:840px}
+#logBody{overflow-x:auto}
+#logBody table{min-width:640px}
+@media (max-width:720px){
+  header{padding:12px 14px}
+  main{padding:14px 10px}
+  .grid2,.grid3{grid-template-columns:1fr}
+  .modal{padding:18px 14px}
+  .overlay{padding:10px}
+  .stats{grid-template-columns:repeat(2,1fr);gap:10px}
+  .filterbar .ftext{flex:1;width:auto;min-width:140px}
+}
+@media (prefers-reduced-motion:reduce){
+  button{transition:none}
+  button.spin svg{animation:none}
+}
+
+/* ---- 视觉升级：渐变品牌、玻璃顶栏、卡片质感、暗色模式 ---- */
+:root{--field:#fff;--hover:#f6f8fc;--head-bg:#fafbfd;--ring:rgba(79,70,229,.16)}
+body{font-family:-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  background:linear-gradient(180deg,#eef2ff 0,#f4f6fb 220px,var(--bg) 420px);min-height:100vh;
+  -webkit-font-smoothing:antialiased}
+header{background:rgba(255,255,255,.82);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid rgba(226,232,240,.7);padding:12px 24px}
+.brand{font-size:19px;letter-spacing:-.02em}
+.brand-logo{width:34px;height:34px;border-radius:10px;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,#4f46e5,#7c3aed 55%,#2563eb);box-shadow:0 6px 16px rgba(79,70,229,.35)}
+.brand-logo svg{width:20px;height:20px}
+.brand small{font-size:12px;margin-left:2px}
+button{border-radius:10px;padding:7px 15px;font-weight:500;transition:all .16s ease}
+button:hover{border-color:#c7d2fe;color:#4f46e5;background:#eef2ff;transform:translateY(-1px)}
+button:active{transform:translateY(0)}
+button.primary{background:linear-gradient(135deg,#4f46e5,#2563eb);border-color:transparent;color:#fff;
+  box-shadow:0 6px 16px rgba(79,70,229,.32)}
+button.primary:hover{background:linear-gradient(135deg,#4338ca,#1d4ed8);color:#fff;box-shadow:0 8px 20px rgba(79,70,229,.4)}
+button.danger:hover{background:var(--red-bg)}
+button.icon{border-radius:9px}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{
+  outline:none;border-color:#818cf8;box-shadow:0 0 0 3px var(--ring)}
+main{padding:24px}
+.stats{gap:16px;margin-bottom:22px}
+.stat{border-radius:16px;padding:18px 20px;position:relative;overflow:hidden;
+  box-shadow:0 1px 2px rgba(16,24,40,.05),0 8px 24px -12px rgba(16,24,40,.12);transition:transform .16s ease,box-shadow .16s ease}
+.stat:hover{transform:translateY(-2px);box-shadow:0 2px 4px rgba(16,24,40,.06),0 14px 30px -12px rgba(16,24,40,.18)}
+.stat::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,#4f46e5,#2563eb)}
+.stat:nth-child(2)::before{background:linear-gradient(180deg,#16a34a,#059669)}
+.stat:nth-child(3)::before{background:linear-gradient(180deg,#d97706,#f59e0b)}
+.stat:nth-child(4)::before{background:linear-gradient(180deg,#7c3aed,#db2777)}
+.stat .l{font-size:12px;letter-spacing:.04em}
+.stat .v{font-size:28px;font-weight:750;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.panel{border-radius:16px;box-shadow:0 1px 2px rgba(16,24,40,.05),0 12px 32px -16px rgba(16,24,40,.14)}
+th{background:var(--head-bg);letter-spacing:.05em;text-transform:uppercase;font-size:11px;padding:13px 16px}
+td{padding:13px 16px}
+tr:hover td{background:var(--hover)}
+.tname{font-size:14px}
+.badge{padding:3px 11px;border:1px solid transparent}
+.badge.on,.badge.ok{border-color:#bbf7d0}
+.badge.fail,.badge.challenge{border-color:#fecaca}
+.badge.http{border-color:#bfdbfe}
+.badge.browser{border-color:#ddd6fe}
+.filterbar{padding:12px 16px;background:var(--head-bg)}
+.filterbar select,.filterbar .ftext,.combo-box,.combo-pop,.combo-add,.frow input,.frow select,.frow textarea{
+  background:var(--field);border-radius:10px}
+.combo-pop{border-radius:12px}
+.combo-item:hover{background:var(--hover)}
+.fieldset{background:var(--hover);border-radius:12px}
+.overlay{background:rgba(15,23,42,.5);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.overlay.show .modal{animation:modalIn .22s cubic-bezier(.21,1.02,.55,1.1)}
+@keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
+.modal{border-radius:18px;padding:24px 26px;box-shadow:0 24px 60px -12px rgba(15,23,42,.35)}
+.modal h3{font-size:17px;letter-spacing:-.01em}
+.snippet{background:var(--hover);border-radius:10px}
+#toast{background:rgba(17,24,39,.92);backdrop-filter:blur(8px);border-radius:999px;padding:11px 22px;
+  box-shadow:0 12px 32px rgba(15,23,42,.35);transform:translate(-50%,8px)}
+#toast.show{transform:translate(-50%,0)}
+.empty{padding:56px 0}
+.empty .big{font-size:42px;filter:grayscale(.15)}
+.skel td{padding:16px}
+.skel-bar{height:14px;border-radius:7px;background:linear-gradient(90deg,var(--gray-bg) 25%,var(--line) 50%,var(--gray-bg) 75%);
+  background-size:200% 100%;animation:skel 1.2s infinite}
+@keyframes skel{to{background-position:-200% 0}}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:8px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:#94a3b8;border:2px solid transparent;background-clip:content-box}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0b1120;--card:#111827;--line:#1f2937;--txt:#e5e7eb;--muted:#94a3b8;
+    --green:#4ade80;--green-bg:#052e16;--red:#f87171;--red-bg:#450a0a;--amber:#fbbf24;--amber-bg:#451a03;
+    --gray-bg:#1f2937;--purple:#c4b5fd;--purple-bg:#2e1065;--field:#0f172a;--hover:#16213a;--head-bg:#0f172a;
+    --ring:rgba(129,140,248,.28);--shadow:0 1px 3px rgba(0,0,0,.4)}
+  body{background:linear-gradient(180deg,#111a33 0,#0b1120 260px)}
+  header{background:rgba(17,24,39,.82);border-bottom-color:rgba(31,41,55,.8)}
+  button:hover{background:#1e1b4b;border-color:#4338ca;color:#c7d2fe}
+  button.icon:hover{background:#1e1b4b}
+  .badge.http{background:#172554;color:#93c5fd;border-color:#1e3a8a}
+  .badge.ssh{background:#022c22;color:#6ee7b7}
+  .badge.running{background:#172554;color:#93c5fd}
+  .banner{border-color:#92400e}
+  ::-webkit-scrollbar-thumb{background:#334155;border:2px solid transparent;background-clip:content-box}
+}
 .hidden{display:none!important}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">⏰ web-cron <small>多功能定时任务管理</small></div>
+  <div class="brand"><span class="brand-logo"><svg viewBox="0 0 64 64" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="32" r="21"/><path d="M32 19v14l10 6"/></svg></span>web-cron <small>多功能定时任务管理</small></div>
   <div class="hd-actions">
     <button id="btnExport">导出备份</button>
     <button id="btnImport">导入备份</button>
@@ -121,7 +226,7 @@ td .muted{margin-top:3px}
   </section>
   <section class="panel">
     <div class="filterbar hidden" id="filterBar">
-      <input id="filterText" class="ftext" placeholder="搜索名称/URL" oninput="render(LASTDATA)">
+      <input id="filterText" class="ftext" placeholder="搜索名称/URL" oninput="scheduleRender()">
       <select id="filterEnabled" onchange="render(LASTDATA)">
         <option value="">全部状态</option><option value="1">运行中</option><option value="0">已暂停</option>
       </select>
@@ -129,14 +234,14 @@ td .muted{margin-top:3px}
       <button class="mini" onclick="resetFilter()">清空</button>
       <span class="muted" id="filterCount"></span>
     </div>
-    <table>
+    <div class="table-wrap"><table>
       <thead><tr>
         <th style="width:80px">状态</th><th>任务</th><th style="width:170px">调度规则</th>
         <th style="width:190px">上次执行</th><th style="width:160px">下次执行</th>
         <th style="width:210px;text-align:right">操作</th>
       </tr></thead>
-      <tbody id="taskBody"></tbody>
-    </table>
+      <tbody id="taskBody"><tr class="skel"><td colspan="7"><div class="skel-bar"></div></td></tr><tr class="skel"><td colspan="7"><div class="skel-bar" style="width:72%"></div></td></tr><tr class="skel"><td colspan="7"><div class="skel-bar" style="width:55%"></div></td></tr></tbody>
+    </table></div>
     <div class="empty hidden" id="emptyBox"><div class="big">📭</div>还没有任务，点击右上角「新建任务」添加第一个定时访问任务</div>
     <div class="empty hidden" id="noMatchBox"><div class="big">🔍</div>当前筛选条件下没有匹配的任务</div>
   </section>
@@ -188,7 +293,7 @@ td .muted{margin-top:3px}
   <div class="modal" style="max-width:760px">
     <h3 id="logTitle">执行日志</h3>
     <div id="logBody"></div>
-    <div class="mfoot"><button onclick="document.getElementById('logOverlay').classList.remove('show')">关闭</button></div>
+    <div class="mfoot"><button class="danger" id="btnClearLog" onclick="clearLog(this)">清空日志</button><button onclick="document.getElementById('logOverlay').classList.remove('show')">关闭</button></div>
   </div>
 </div>
 
@@ -196,7 +301,7 @@ td .muted{margin-top:3px}
   <div class="modal" style="max-width:500px">
     <h3>☁️ Gist 同步</h3>
     <div class="muted" style="margin-bottom:12px">把任务配置备份到 GitHub 私密 Gist，在多个部署之间同步。</div>
-    <div class="frow"><label>GitHub Token（ghp_ xxx）</label><input id="gToken" placeholder="ghp_xxxxxxxx"></div>
+    <div class="frow"><label>GitHub Token（ghp_ xxx）</label><input id="gToken" type="password" autocomplete="off" placeholder="ghp_xxxxxxxx"></div>
     <div class="frow"><label>Gist ID（留空即可，首次上传自动创建并回填）</label><input id="gGistId" placeholder="留空则上传时自动创建新 Gist"></div>
     <div class="frow" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <label class="checkline" style="display:flex;align-items:center;font-size:13px;font-weight:400;color:var(--txt);margin:0"><input type="checkbox" id="gAuto"> 自动同步</label>
@@ -225,14 +330,46 @@ td .muted{margin-top:3px}
 <script>
 let TASKS = [], TZ = 'UTC', editingId = null, authRequired = false;
 function $(id){ return document.getElementById(id); }
-function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+var fmtCache={};
 function fmt(ts){
   if(!ts) return '';
-  try{ return new Intl.DateTimeFormat('zh-CN',{timeZone:TZ,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date(ts)).replace(/\//g,'-'); }
+  try{
+    // formatter 构造很贵且每行调用两次，旧实现每次新建；按时区缓存复用
+    var f=fmtCache[TZ];
+    if(!f){
+      f=new Intl.DateTimeFormat('zh-CN',{timeZone:TZ,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+      fmtCache[TZ]=f;
+    }
+    return f.format(new Date(ts)).replace(/\//g,'-');
+  }
   catch(e){ return new Date(ts).toISOString(); }
 }
 function hdr(){ var h={'Content-Type':'application/json'}, p=localStorage.getItem('cw_pwd'); if(p) h['X-Auth']=p; return h; }
 function toast(msg){ var t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(t._h); t._h=setTimeout(function(){t.classList.remove('show');},2200); }
+
+// ---- 刷新与反馈优化 ----
+// 搜索输入去抖：旧实现每个按键都全量重建任务表 DOM，任务多时打字发涩。
+var renderTimer=null;
+function scheduleRender(){
+  clearTimeout(renderTimer);
+  renderTimer=setTimeout(function(){ render(LASTDATA); },120);
+}
+// 数据与筛选条件都没变时跳过整表重建（每 15 秒自动刷新大多数时候无变化，
+// 旧实现照样重建 tbody、分组下拉，hover/选中/滚动位置都被打断）。
+function renderSig(d){
+  var ft=document.getElementById('filterText');
+  var fm=document.getElementById('filterMode');
+  var fe=document.getElementById('filterEnabled');
+  var fg=document.getElementById('filterGroup');
+  return JSON.stringify(d)+'|'+(ft?ft.value:'')+'|'+(fm?fm.value:'')+'|'+(fe?fe.value:'')+'|'+(fg?fg.value:'');
+}
+function setBusy(btn,on){
+  if(!btn) return;
+  btn.disabled=on;
+  btn.classList.toggle('spin',on);
+}
+
 async function api(path, opts){
   opts = opts || {};
   opts.headers = Object.assign({}, hdr(), opts.headers || {});
@@ -378,8 +515,12 @@ function lastBadge(t){
   return '<span class="badge fail" title="'+esc(t.last_error||'')+'">✗ '+(t.last_status_code==null?'-':t.last_status_code)+' · '+esc(t.last_error||'失败')+'</span>';
 }
 function render(d){
+  if(!d) return;
   TASKS = d.tasks; TZ = d.timezone || 'UTC'; authRequired = d.auth_required;
   LASTDATA = d;
+  var sig=renderSig(d);
+  if(sig===render._sig) return;
+  render._sig=sig;
   if(authRequired) $('btnLogout').classList.remove('hidden');
   var s=d.stats;
   $('stTasks').textContent=s.tasks; $('stEnabled').textContent=s.enabled;
@@ -411,22 +552,34 @@ function render(d){
       '<td>'+lastBadge(t)+'<div class="muted">'+esc(t.last_run_at_str||'')+'</div></td>'+
       '<td class="muted">'+(t.enabled?esc(t.next_run_at_str||'等待调度'):'—')+'</td>'+
       '<td><div class="ops">'+
-        '<button class="icon" title="立即执行" onclick="runNow('+t.id+')">'+svgIcon('play')+'</button>'+
-        '<button class="icon" title="'+(t.enabled?'暂停':'启动')+'" onclick="toggleTask('+t.id+')">'+svgIcon(t.enabled?'pause':'power')+'</button>'+
+        '<button class="icon" title="立即执行" onclick="runNow('+t.id+',this)">'+svgIcon('play')+'</button>'+
+        '<button class="icon" title="'+(t.enabled?'暂停':'启动')+'" onclick="toggleTask('+t.id+',this)">'+svgIcon(t.enabled?'pause':'power')+'</button>'+
         '<button class="icon" title="执行日志" onclick="showLog('+t.id+')">'+svgIcon('log')+'</button>'+
         '<button class="icon" title="编辑" onclick="openEdit('+t.id+')">'+svgIcon('edit')+'</button>'+
-        '<button class="icon danger" title="删除" onclick="delTask('+t.id+')">'+svgIcon('del')+'</button>'+
+        '<button class="icon danger" title="删除" onclick="delTask('+t.id+',this)">'+svgIcon('del')+'</button>'+
       '</div></td></tr>';
   }).join('');
   $('emptyBox').classList.toggle('hidden', TASKS.length>0);
   $('noMatchBox').classList.toggle('hidden', !(TASKS.length>0 && list.length===0));
 }
-var LAST=null, LASTDATA=null, dragBusy=false;
+var LAST=null, LASTDATA=null, dragBusy=false, loadBusy=false, loadQueued=false;
 async function load(){
-  if(dragBusy) return;  // 拖拽进行中跳过自动刷新，避免定时 render 打断拖拽
+  if(dragBusy) return;  // 拖拽进行中跳过刷新，避免 render 打断拖拽
+  if(loadBusy){ loadQueued=true; return; }  // 慢链路下防请求堆叠/乱序渲染
+  loadBusy=true;
   try{ LAST=await api('/api/tasks'); render(LAST); }
   catch(e){ if(e.message!=='unauthorized') toast('加载失败: '+e.message); }
+  finally{
+    loadBusy=false;
+    if(loadQueued){ loadQueued=false; load(); }
+  }
 }
+function loadAuto(){
+  if(document.hidden || dragBusy) return;
+  if(document.querySelector('.overlay.show')) return;  // 弹窗打开时不打断编辑/重命名
+  load();
+}
+document.addEventListener('visibilitychange',function(){ if(!document.hidden) loadAuto(); });
 function svgIcon(n){
   var P={
     play:'<polygon points="6 4 20 12 6 20 6 4"/>',
@@ -530,6 +683,9 @@ function tryCloseEdit(){
 }
 function closeEdit(){ $('editOverlay').classList.remove('show'); editingId=null; editSnapshot=null; }
 async function save(){
+  var btn=$('btnSave');
+  if(btn.disabled) return;  // 防连点重复创建任务
+  btn.disabled=true; btn.textContent='保存中…';
   var payload={ name:$('fName').value, group:$('fGroup').value, url:$('fUrl').value, method:$('fMethod').value,
     timeout_seconds:+$('fTimeout').value, retries:+$('fRetries').value,
     schedule_type:$('fStype').value, interval_minutes:+$('fInterval').value,
@@ -540,29 +696,45 @@ async function save(){
     else await api('/api/tasks',{method:'POST',body:JSON.stringify(payload)});
     closeEdit(); toast('已保存'); load();
   }catch(e){ $('editErr').textContent=e.message; }
+  finally{ btn.disabled=false; btn.textContent='保存'; }
 }
-async function runNow(id){
+async function runNow(id,btn){
+  if(btn && btn.disabled) return;
+  setBusy(btn,true);
   toast('正在执行…');
   try{
-    var r=await api('/api/tasks/'+id+'/run',{method:'POST'});
+    var r=await api('/api/tasks/'+id+'/run',{method:'POST',timeoutMs:0});
     if(r.result.ok) toast('✓ 执行成功 · HTTP '+r.result.status_code+' · '+r.result.duration_ms+'ms');
     else toast('✗ 执行失败 · '+(r.result.error||('HTTP '+r.result.status_code)));
-    load();
+    await load();
   }catch(e){ toast('执行失败: '+e.message); }
+  finally{ setBusy(btn,false); }
 }
-async function toggleTask(id){ try{ await api('/api/tasks/'+id+'/toggle',{method:'POST'}); load(); }catch(e){ toast(e.message); } }
-async function delTask(id){
+async function toggleTask(id,btn){
+  if(btn && btn.disabled) return;
+  setBusy(btn,true);
+  try{ await api('/api/tasks/'+id+'/toggle',{method:'POST'}); await load(); }
+  catch(e){ toast(e.message); }
+  finally{ setBusy(btn,false); }
+}
+async function delTask(id,btn){
   var t=taskById(id);
   if(!confirm('确定删除任务「'+t.name+'」？其执行历史也将删除。')) return;
-  try{ await api('/api/tasks/'+id,{method:'DELETE'}); toast('已删除'); load(); }catch(e){ toast(e.message); }
+  setBusy(btn,true);
+  try{ await api('/api/tasks/'+id,{method:'DELETE'}); toast('已删除'); await load(); }
+  catch(e){ toast(e.message); }
+  finally{ setBusy(btn,false); }
 }
+var currentLogId=null, currentLogName='';
 async function showLog(id){
   var t=taskById(id);
+  currentLogId=id; currentLogName=t.name||'';
   $('logTitle').textContent='📜 执行日志 — '+t.name;
   $('logBody').innerHTML='<div class="muted">加载中…</div>';
   $('logOverlay').classList.add('show');
   try{
     var r=await api('/api/tasks/'+id+'/history?limit=50');
+    if(currentLogId!==id) return; // 快速切换任务时旧响应不覆盖新标题
     $('logBody').innerHTML = r.history.length===0 ? '<div class="empty">暂无执行记录</div>' :
       '<table><thead><tr><th>时间</th><th>结果</th><th>状态码</th><th>耗时</th><th>详情</th></tr></thead><tbody>'+
       r.history.map(function(h){
@@ -572,6 +744,18 @@ async function showLog(id){
           '<td><div class="muted">'+esc(h.error||'')+'</div>'+(h.snippet?'<div class="snippet">'+esc(h.snippet)+'</div>':'')+'</td></tr>';
       }).join('')+'</tbody></table>';
   }catch(e){ $('logBody').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
+}
+async function clearLog(btn){
+  if(currentLogId==null || (btn && btn.disabled)) return;
+  if(!confirm('确定清空任务「'+currentLogName+'」的全部执行日志吗？此操作不可恢复。')) return;
+  setBusy(btn,true);
+  try{
+    var r=await api('/api/tasks/'+currentLogId+'/history',{method:'DELETE'});
+    $('logBody').innerHTML='<div class="empty">暂无执行记录</div>';
+    toast('已清空 '+(r.cleared||0)+' 条日志');
+    load();
+  }catch(e){ toast('清空失败: '+e.message); }
+  finally{ setBusy(btn,false); }
 }
 async function doExport(){
   try{
@@ -599,6 +783,7 @@ $('btnExport').onclick=doExport;
 $('btnImport').onclick=function(){ $('importFile').click(); };
 $('importFile').onchange=async function(ev){
   var f=ev.target.files[0]; if(!f) return;
+  if(f.size>10*1024*1024){ toast('导入文件过大（最多 10MB）'); ev.target.value=''; return; }
   try{
     var text=await f.text();
     var r=await api('/api/import',{method:'POST',body:text});
@@ -608,14 +793,22 @@ $('importFile').onchange=async function(ev){
 };
 // ---- Gist 同步：先保存弹窗里的配置再执行上传/下载，改完 Token 直接点即可 ----
 function closeGist(){ document.getElementById('gistOverlay').classList.remove('show'); }
+function gistBtnsBusy(on){
+  ['btnGistSave','btnGistPush','btnGistPull'].forEach(function(id){
+    var b=$(id); if(b) b.disabled=on;
+  });
+}
 function openGist(){
   $('gistErr').textContent='';
   $('gistOverlay').classList.add('show');
+  gistBtnsBusy(true); // 回填完成前禁用，防把空配置覆盖回服务端
   api('/api/gist').then(function(g){
-    $('gToken').value=g.token||''; $('gGistId').value=g.gist_id||'';
+    $('gToken').value=''; $('gToken').placeholder=g.token_hint||'ghp_xxxxxxxx';
+    $('gGistId').value=g.gist_id||'';
     $('gAuto').checked=!!g.auto; $('gInterval').value=g.interval_min==null?5:g.interval_min;
     $('gStatus').textContent=g.last_result?('上次同步：'+(g.synced_at?fmt(g.synced_at):'')+' · '+g.last_result):'';
-  }).catch(function(e){ $('gistErr').textContent=e.message; });
+  }).catch(function(e){ $('gistErr').textContent=e.message; })
+  .then(function(){ gistBtnsBusy(false); });
 }
 async function gistSaveCfg(){
   await api('/api/gist',{method:'PUT',body:JSON.stringify({
@@ -626,7 +819,7 @@ async function gistPush(){
   try{
     $('gistErr').textContent='';
     await gistSaveCfg();
-    var r=await api('/api/gist/push',{method:'POST'});
+    var r=await api('/api/gist/push',{method:'POST',timeoutMs:60000});
     $('gGistId').value=r.gist_id||$('gGistId').value;
     toast(r.created?'已创建私密 Gist 并上传':'已上传到 Gist');
   }catch(e){ $('gistErr').textContent=e.message; }
@@ -636,7 +829,7 @@ async function gistPull(){
   try{
     $('gistErr').textContent='';
     await gistSaveCfg();
-    var r=await api('/api/gist/pull',{method:'POST'});
+    var r=await api('/api/gist/pull',{method:'POST',timeoutMs:60000});
     closeGist();
     toast('已从 Gist 恢复：成功 '+r.imported+' 个，跳过 '+r.skipped+' 个');
     load();
@@ -644,10 +837,10 @@ async function gistPull(){
 }
 $('btnGist').onclick=openGist;
 $('btnGistSave').onclick=async function(){ try{ await gistSaveCfg(); toast('Gist 配置已保存'); }catch(e){ $('gistErr').textContent=e.message; } };
-$('btnGistPush').onclick=gistPush;
-$('btnGistPull').onclick=gistPull;
+$('btnGistPush').onclick=async function(){ if(this.disabled) return; gistBtnsBusy(true); try{ await gistPush(); }finally{ gistBtnsBusy(false); } };
+$('btnGistPull').onclick=async function(){ if(this.disabled) return; gistBtnsBusy(true); try{ await gistPull(); }finally{ gistBtnsBusy(false); } };
 load();
-setInterval(load,15000);
+setInterval(loadAuto,15000);
 
 // 弹窗：点击遮罩空白区关闭，避免长日志必须滚到底部才能点「关闭」。
 // 仅带 data-dismiss="outside" 的遮罩生效；登录框不带 —— 关掉后没有入口重新登录。

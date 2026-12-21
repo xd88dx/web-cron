@@ -14,6 +14,8 @@ web-cron - 多功能 Cron 定时任务管理（定时访问设定的网址）
 """
 import gzip
 import hashlib
+import hmac
+import secrets
 import json
 import os
 import random
@@ -64,7 +66,15 @@ USE_ENV_PROXY = (
 HISTORY_KEEP = 200  # 每个任务保留的历史条数
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "web-cron-please-change-this-secret")
+# SECRET_KEY 未设置时在 init_db 后随机生成并持久化到 settings 表；
+# 旧默认密钥写在公开仓库里，任何人都能伪造 session 绕过面板密码。
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    MAX_CONTENT_LENGTH=10 * 1024 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "").strip() == "1",
+)
 
 # urllib 默认会读取 http_proxy 环境变量，免费托管/本地代理环境下容易截胡请求，默认禁用
 _opener = urlrequest.build_opener() if USE_ENV_PROXY else urlrequest.build_opener(
@@ -75,14 +85,22 @@ _opener = urlrequest.build_opener() if USE_ENV_PROXY else urlrequest.build_opene
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    # journal_mode=WAL 是库文件级持久设置，只在 init_db 设一次即可；
+    # 旧实现每个连接都执行一遍。busy_timeout 让并发写等待而不是直接报
+    # "database is locked"（调度线程写历史与面板操作撞车时尤其明显），
+    # synchronous=NORMAL 是 WAL 下的常规搭配，写延迟明显低于默认 FULL。
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=-8000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     return conn
 
 
 def init_db():
     with closing(db()) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS tasks(
@@ -127,6 +145,7 @@ def init_db():
                 value TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_history_time ON history(run_at);
             """
         )
         # 旧库平滑迁移：tasks 缺列时自动补上（新库由建表语句直接包含）
@@ -141,7 +160,24 @@ def init_db():
         if "group" not in cols:
             conn.execute('ALTER TABLE tasks ADD COLUMN "group" TEXT NOT NULL DEFAULT \'\'')
             app.logger.info("已迁移：tasks 表新增 group 列")
+        # 启动清孤儿历史（执行中删任务等竞态遗留）
+        conn.execute("DELETE FROM history WHERE task_id NOT IN (SELECT id FROM tasks)")
         conn.commit()
+    # 未设 SECRET_KEY 时随机生成并持久化，重启后 session 不失效、也不可伪造
+    if not os.environ.get("SECRET_KEY"):
+        with closing(db()) as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key='secret_key'").fetchone()
+            if row and row["value"]:
+                app.secret_key = row["value"]
+            else:
+                app.secret_key = secrets.token_hex(32)
+                conn.execute(
+                    "INSERT INTO settings(key,value) VALUES('secret_key',?)"
+                    " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (app.secret_key,),
+                )
+                conn.commit()
 
 
 def now_str():
@@ -150,7 +186,51 @@ def now_str():
 
 # ----------------------------------------------------------------------- 调度器
 
-scheduler = BackgroundScheduler(timezone=APP_TIMEZONE)
+try:
+    scheduler = BackgroundScheduler(timezone=APP_TIMEZONE)
+except Exception:
+    print("[web-cron] APP_TIMEZONE=%r 无效，回退服务器本地时区" % APP_TIMEZONE)
+    APP_TIMEZONE = None
+    scheduler = BackgroundScheduler()
+
+
+def convert_cron_dow(expr):
+    """标准 cron 星期 0/7=周日、1=周一…6=周六；APScheduler 是 0=周一…6=周日，
+    且 from_crontab 不做转换（实测差一天、7 直接报错）。把星期段展开成集合，
+    映射到 APScheduler 口径再拼回去，与另两版语义对齐。"""
+    parts = str(expr or "").strip().split()
+    if len(parts) != 5:
+        return expr
+    field = parts[4]
+    if field == "*":
+        return expr
+    values = set()
+    for part in field.split(","):
+        base, _, step_s = part.partition("/")
+        step = int(step_s) if step_s else 1
+        if step < 1:
+            raise ValueError("cron 星期段步长无效: %s" % part)
+        if base == "*":
+            lo, hi = 0, 7
+        elif "-" in base:
+            a, b = base.split("-", 1)
+            lo, hi = int(a), int(b)
+        else:
+            lo = hi = int(base)
+            if step_s:
+                hi = 7
+        if lo < 0 or hi > 7 or lo > hi:
+            raise ValueError("cron 星期段超出范围 0-7: %s" % part)
+        for v in range(lo, hi + 1, step):
+            values.add((v + 6) % 7)  # 标准 0/7(周日)->6, 1(周一)->0, …, 6(周六)->5
+    if not values:
+        raise ValueError("cron 星期段无有效取值: %s" % field)
+    parts[4] = ",".join(str(v) for v in sorted(values))
+    return " ".join(parts)
+
+
+def make_cron_trigger(expr):
+    return CronTrigger.from_crontab(convert_cron_dow(expr), timezone=APP_TIMEZONE)
 
 
 def schedule_task(row):
@@ -161,7 +241,7 @@ def schedule_task(row):
     # 与完整版 computeNextRun 的「0~N 分钟随机加时」语义一致。
     jitter = int(row["jitter_minutes"] or 0) * 60
     if row["schedule_type"] == "cron":
-        trigger = CronTrigger.from_crontab(row["cron_expr"], timezone=APP_TIMEZONE)
+        trigger = make_cron_trigger(row["cron_expr"])
         if jitter:
             trigger.jitter = jitter  # from_crontab 不收 jitter，按其内部字段名补上
     else:
@@ -178,6 +258,21 @@ def schedule_task(row):
         coalesce=True,
         misfire_grace_time=120,
     )
+
+
+def schedule_task_safe(row):
+    """commit 后注册调度：失败只记日志不抛 500（任务已落库）；
+    注册前复查任务仍存在且启用，避免并发删除后 job 被复活空转。"""
+    try:
+        with closing(db()) as conn:
+            cur = conn.execute(
+                "SELECT enabled FROM tasks WHERE id=?", (row["id"],)).fetchone()
+        if cur is None or not cur["enabled"]:
+            unschedule_task(row["id"])
+            return
+        schedule_task(row)
+    except Exception as e:
+        app.logger.error("注册调度失败 task_%s: %s", row["id"], e)
 
 
 def unschedule_task(task_id):
@@ -278,26 +373,40 @@ def do_http(task):
         headers.setdefault("Content-Type", "application/json")
     req = urlrequest.Request(task["url"], data=data, method=method, headers=headers)
     start = time.monotonic()
+    timeout_s = int(task["timeout_seconds"])
     code, snippet, err = None, "", ""
-    try:
-        with _opener.open(req, timeout=int(task["timeout_seconds"])) as resp:
-            code = resp.status
-            raw = resp.read(262144)  # 上限 256KB，防大响应拖垮
-            enc = (resp.headers.get("Content-Encoding") or "").lower()
+
+    def read_capped(resp):
+        # 分块读 + 总 deadline：urlopen 的 timeout 只是单次 socket 超时，
+        # 慢滴漏服务器能把执行线程挂远超 timeout_seconds。
+        chunks, total = [], 0
+        while total < 262144:
+            if time.monotonic() - start > timeout_s:
+                raise TimeoutError("timeout")
+            chunk = resp.read(min(65536, 262144 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        # 解压输出同样限 256KB，防 gzip 炸弹（256KB 压缩可膨胀到 GB 级）
+        try:
             if "gzip" in enc:
-                try:
-                    raw = gzip.decompress(raw)
-                except Exception:
-                    pass
+                raw = zlib.decompressobj(31).decompress(raw, 262144)
             elif "deflate" in enc:
                 try:
-                    raw = zlib.decompress(raw)
+                    raw = zlib.decompressobj().decompress(raw, 262144)
                 except Exception:
-                    try:
-                        raw = zlib.decompress(raw, -zlib.MAX_WBITS)
-                    except Exception:
-                        pass
-            snippet = raw.decode("utf-8", "replace")
+                    raw = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, 262144)
+        except Exception:
+            pass
+        return raw.decode("utf-8", "replace")
+
+    try:
+        with _opener.open(req, timeout=timeout_s) as resp:
+            code = resp.status
+            snippet = read_capped(resp)
         ok = 200 <= code < 400
         if not ok:
             err = "HTTP %s" % code
@@ -305,6 +414,10 @@ def do_http(task):
         ok = False
         code = e.code
         err = "HTTP %s" % e.code
+        try:
+            snippet = read_capped(e)
+        except Exception:
+            snippet = ""
     except URLError as e:
         ok = False
         err = str(getattr(e, "reason", e))
@@ -315,8 +428,27 @@ def do_http(task):
     return ok, code, dur, err, snippet[:2000]
 
 
+_running = set()
+_running_lock = threading.Lock()
+
+
 def execute_task(task_id):
-    """执行任务（含重试），写历史并更新统计。供调度器与手动执行共用。"""
+    """执行任务（含重试），写历史并更新统计。供调度器与手动执行共用。
+    同一任务防重入：调度器 max_instances=1 只挡定时触发，手动连点或
+    手动与定时撞车旧实现会并发执行两次。"""
+    with _running_lock:
+        if task_id in _running:
+            return dict(ok=False, status_code=None, duration_ms=0,
+                        error="任务正在执行中，请稍后再试", run_at=now_str(), snippet="")
+        _running.add(task_id)
+    try:
+        return _execute_task_inner(task_id)
+    finally:
+        with _running_lock:
+            _running.discard(task_id)
+
+
+def _execute_task_inner(task_id):
     with closing(db()) as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if row is None:
@@ -332,6 +464,10 @@ def execute_task(task_id):
     ok, code, dur, err, snippet = result
     run_at = now_str()
     with closing(db()) as conn:
+        # 执行期间任务被删时不再写入，避免孤儿日志（统计会算它、界面上却永远看不到）
+        if conn.execute("SELECT 1 FROM tasks WHERE id=?", (row["id"],)).fetchone() is None:
+            return dict(ok=ok, status_code=code, duration_ms=dur, error=err,
+                        run_at=run_at, snippet=snippet)
         conn.execute(
             "INSERT INTO history(task_id,task_name,run_at,ok,status_code,duration_ms,error,snippet)"
             " VALUES(?,?,?,?,?,?,?,?)",
@@ -355,6 +491,38 @@ def execute_task(task_id):
     )
 
 
+# -------------------------------------------------------------------------- 响应压缩
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.after_request
+def compress_response(resp):
+    """面板 HTML 与 /api/tasks 在慢链路上全量明文传输很吃亏；
+    超过 1KB 的 HTML/JSON 且客户端支持时 gzip（通常压到 1/4 以下）。"""
+    if resp.direct_passthrough or resp.status_code != 200:
+        return resp
+    if "gzip" not in request.headers.get("Accept-Encoding", ""):
+        return resp
+    if resp.mimetype not in ("text/html", "application/json"):
+        return resp
+    data = resp.get_data()
+    if len(data) < 1024:
+        return resp
+    resp.set_data(gzip.compress(data, compresslevel=6))
+    resp.headers["Content-Encoding"] = "gzip"
+    resp.headers["Content-Length"] = str(len(resp.get_data()))
+    resp.headers["Vary"] = "Accept-Encoding"
+    return resp
+
+
 # -------------------------------------------------------------------------- 认证
 
 
@@ -365,7 +533,7 @@ def guard():
     p = request.path
     if p == "/" or p.startswith("/static") or p == "/api/login":
         return None
-    if p.startswith("/api/") and not session.get("auth"):
+    if p.startswith("/api/") and session.get("auth") != _pw_fingerprint():
         return jsonify(error="unauthorized"), 401
     return None
 
@@ -378,12 +546,37 @@ def index():
     return render_template("index.html")
 
 
+_login_fails = {}
+_login_lock = threading.Lock()
+
+
+def _pw_fingerprint():
+    return hashlib.sha256(PANEL_PASSWORD.encode()).hexdigest()[:16]
+
+
 @app.post("/api/login")
 def login():
+    ip = request.remote_addr or "unknown"
+    now = time.time()
+    with _login_lock:
+        rec = _login_fails.get(ip)
+        if rec and rec[1] > now and rec[0] >= 10:
+            return jsonify(error="登录失败次数过多，请 5 分钟后再试"), 429
     data = request.get_json(force=True, silent=True) or {}
-    if data.get("password", "") == PANEL_PASSWORD:
-        session["auth"] = True
+    given = data.get("password", "") if isinstance(data, dict) else ""
+    if isinstance(given, str) and hmac.compare_digest(given, PANEL_PASSWORD):
+        with _login_lock:
+            _login_fails.pop(ip, None)
+        session["auth"] = _pw_fingerprint()
         return jsonify(ok=True)
+    with _login_lock:
+        rec = _login_fails.get(ip)
+        if not rec or rec[1] <= now:
+            rec = [0, now + 300]
+        rec[0] += 1
+        if len(_login_fails) > 1000:
+            _login_fails.clear()
+        _login_fails[ip] = rec
     return jsonify(error="密码错误"), 401
 
 
@@ -393,13 +586,28 @@ def logout():
     return jsonify(ok=True)
 
 
+def _s(v):
+    return v if isinstance(v, str) else ""
+
+
 def validate_payload(data):
-    name = (data.get("name") or "").strip()
-    url = (data.get("url") or "").strip()
+    if not isinstance(data, dict):
+        return None, "请求内容无效"
+    name = _s(data.get("name")).strip()
+    url = _s(data.get("url")).strip()
     if not name:
         return None, "名称不能为空"
-    if not url.startswith(("http://", "https://")):
+    if len(name) > 200:
+        return None, "名称过长（最多 200 字）"
+    if len(url) > 2048 or not url.startswith(("http://", "https://")):
         return None, "URL 必须以 http:// 或 https:// 开头"
+    from urllib.parse import urlparse
+    try:
+        host = urlparse(url).hostname
+    except Exception:
+        host = None
+    if not host:
+        return None, "URL 缺少有效主机名"
     st = data.get("schedule_type") or "interval"
     if st not in ("interval", "cron"):
         return None, "调度类型无效"
@@ -409,12 +617,14 @@ def validate_payload(data):
             minutes = int(data.get("interval_minutes"))
         except (TypeError, ValueError):
             return None, "间隔分钟无效"
-        if minutes < 1:
-            return None, "间隔至少 1 分钟"
+        if minutes < 1 or minutes > 525600:
+            return None, "间隔须在 1~525600 分钟之间"
     else:
-        expr = (data.get("cron_expr") or "").strip()
+        expr = _s(data.get("cron_expr")).strip()
+        if len(expr) > 128:
+            return None, "cron 表达式过长"
         try:
-            CronTrigger.from_crontab(expr, timezone=APP_TIMEZONE)
+            make_cron_trigger(expr)
         except Exception as e:
             return None, "cron 表达式无效（5 段式: 分 时 日 月 周）: %s" % e
     method = (data.get("method") or "GET").upper()
@@ -426,10 +636,23 @@ def validate_payload(data):
         jitter = min(1440, max(0, int(data.get("jitter_minutes") or 0)))
     except (TypeError, ValueError):
         return None, "超时/重试次数无效"
+    headers = _s(data.get("headers")).strip()
+    body = _s(data.get("body"))
+    if len(headers) > 8192:
+        return None, "请求头过长（最多 8192 字）"
+    if len(body) > 65536:
+        return None, "请求体过长（最多 65536 字）"
+    if headers.startswith("{"):
+        try:
+            parsed = json.loads(headers)
+            if not isinstance(parsed, dict):
+                raise ValueError("not object")
+        except Exception:
+            return None, "请求头 JSON 格式无效"
     return dict(
-        name=name, group=(data.get("group") or "").strip()[:50], url=url, method=method,
-        headers=(data.get("headers") or "").strip(),
-        body=data.get("body") or "",
+        name=name, group=_s(data.get("group")).strip()[:50], url=url, method=method,
+        headers=headers,
+        body=body,
         schedule_type=st, interval_minutes=minutes, cron_expr=expr,
         jitter_minutes=jitter, timeout_seconds=timeout, retries=retries,
     ), None
@@ -443,17 +666,26 @@ def list_tasks():
         n_tasks = len(rows)
         n_enabled = sum(1 for r in rows if r["enabled"])
         since = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        today = datetime.now().strftime("%Y-%m-%d") + " 00:00:00"
         h24 = conn.execute(
-            "SELECT COUNT(*) c, SUM(ok) s FROM history WHERE run_at >= ?", (since,)
+            "SELECT COUNT(*) c, SUM(ok) s,"
+            " SUM(CASE WHEN run_at >= ? THEN 1 ELSE 0 END) today"
+            " FROM history WHERE run_at >= ?",
+            (today, since),
         ).fetchone()
-        today = datetime.now().strftime("%Y-%m-%d")
-        today_runs = conn.execute(
-            "SELECT COUNT(*) c FROM history WHERE run_at >= ?", (today + " 00:00:00",)
-        ).fetchone()["c"]
     ok24 = int(h24["s"] or 0)
     total24 = int(h24["c"] or 0)
+    today_runs = int(h24["today"] or 0)
+    # 一次取齐全部 job 的下次时间，旧实现逐任务 get_job（每次都抢调度器锁）
+    next_map = {}
+    try:
+        for job in scheduler.get_jobs():
+            if job.next_run_time:
+                next_map[job.id] = job.next_run_time.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        pass
     for t in rows:
-        t["next_run_at"] = next_run_str(t["id"]) if t["enabled"] else None
+        t["next_run_at"] = next_map.get("task_%s" % t["id"]) if t["enabled"] else None
     stats = dict(
         tasks=n_tasks, enabled=n_enabled,
         rate24=round(ok24 * 100.0 / total24, 1) if total24 else None,
@@ -470,6 +702,8 @@ def create_task():
         return jsonify(error=err), 400
     now = now_str()
     with closing(db()) as conn:
+        if conn.execute("SELECT COUNT(*) c FROM tasks").fetchone()["c"] >= 1000:
+            return jsonify(error="任务数量已达上限（1000）"), 400
         # 新任务排在列表末尾
         next_sort = int(conn.execute(
             "SELECT COALESCE(MAX(sort_order),0) m FROM tasks").fetchone()["m"] or 0) + 1
@@ -485,7 +719,7 @@ def create_task():
         conn.commit()
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (cur.lastrowid,)).fetchone()
     if row["enabled"]:
-        schedule_task(row)
+        schedule_task_safe(row)
     schedule_mutation_sync()
     return jsonify(task=dict(row))
 
@@ -503,11 +737,10 @@ def reorder_tasks():
         if len(ids) != len(have) or len(set(ids)) != len(ids) or set(ids) != set(have):
             return jsonify(error="ids 必须恰好包含全部任务 id"), 400
         now = now_str()
-        for i, tid in enumerate(ids):
-            conn.execute(
-                "UPDATE tasks SET sort_order=?, updated_at=? WHERE id=?",
-                (i + 1, now, tid),
-            )
+        conn.executemany(
+            "UPDATE tasks SET sort_order=?, updated_at=? WHERE id=?",
+            [(i + 1, now, tid) for i, tid in enumerate(ids)],
+        )
         conn.commit()
     schedule_mutation_sync()
     return jsonify(ok=True)
@@ -521,15 +754,18 @@ def batch_group_tasks():
     if (not isinstance(ids, list) or not ids
             or not all(isinstance(x, int) and not isinstance(x, bool) for x in ids)):
         return jsonify(error="ids 必须是非空的任务 id 数组"), 400
-    group = str(data.get("group") or "").strip()[:50]
+    group = _s(data.get("group")).strip()[:50]
+    updated = 0
     with closing(db()) as conn:
-        marks = ",".join("?" for _ in ids)
-        cur = conn.execute(
-            f'UPDATE tasks SET "group"=? WHERE id IN ({marks})',
-            [group, *ids],
-        )
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f'UPDATE tasks SET "group"=? WHERE id IN ({marks})',
+                [group, *chunk],
+            )
+            updated += cur.rowcount
         conn.commit()
-        updated = cur.rowcount
     schedule_mutation_sync()
     return jsonify(ok=True, updated=updated)
 
@@ -557,7 +793,7 @@ def update_task(task_id):
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     unschedule_task(task_id)
     if row["enabled"]:
-        schedule_task(row)
+        schedule_task_safe(row)
     schedule_mutation_sync()
     return jsonify(task=dict(row))
 
@@ -565,15 +801,15 @@ def update_task(task_id):
 @app.post("/api/tasks/<int:task_id>/toggle")
 def toggle_task(task_id):
     with closing(db()) as conn:
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if row is None:
+        cur = conn.execute(
+            "UPDATE tasks SET enabled=1-enabled WHERE id=?", (task_id,))
+        if cur.rowcount == 0:
             return jsonify(error="任务不存在"), 404
-        new_val = 0 if row["enabled"] else 1
-        conn.execute("UPDATE tasks SET enabled=? WHERE id=?", (new_val, task_id))
         conn.commit()
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        new_val = row["enabled"]
     if new_val:
-        schedule_task(row)
+        schedule_task_safe(row)
     else:
         unschedule_task(task_id)
     schedule_mutation_sync()
@@ -583,7 +819,9 @@ def toggle_task(task_id):
 @app.delete("/api/tasks/<int:task_id>")
 def delete_task(task_id):
     with closing(db()) as conn:
-        conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        cur = conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        if cur.rowcount == 0:
+            return jsonify(error="任务不存在"), 404
         conn.execute("DELETE FROM history WHERE task_id=?", (task_id,))
         conn.commit()
     unschedule_task(task_id)
@@ -599,9 +837,29 @@ def run_task_now(task_id):
     return jsonify(result=result)
 
 
+@app.delete("/api/tasks/<int:task_id>/history")
+def clear_task_history(task_id):
+    """清空该任务全部日志，并重置「上次执行」状态，与列表展示保持一致。"""
+    with closing(db()) as conn:
+        if conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone() is None:
+            return jsonify(error="任务不存在"), 404
+        cur = conn.execute("DELETE FROM history WHERE task_id=?", (task_id,))
+        cleared = cur.rowcount
+        conn.execute(
+            "UPDATE tasks SET last_run_at=NULL, last_ok=NULL, last_status_code=NULL,"
+            " last_duration_ms=NULL, last_error=NULL, success_count=0, fail_count=0 WHERE id=?",
+            (task_id,),
+        )
+        conn.commit()
+    return jsonify(ok=True, cleared=cleared)
+
+
 @app.get("/api/tasks/<int:task_id>/history")
 def task_history(task_id):
-    limit = min(200, max(1, int(request.args.get("limit", 50))))
+    try:
+        limit = min(200, max(1, int(request.args.get("limit", 50))))
+    except (TypeError, ValueError):
+        limit = 50
     with closing(db()) as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM history WHERE task_id=? ORDER BY id DESC LIMIT ?",
@@ -627,17 +885,27 @@ def import_data():
     tasks = data.get("tasks") or []
     if not isinstance(tasks, list) or not tasks:
         return jsonify(error="导入文件中没有任务数据"), 400
+    if len(tasks) > 1000:
+        return jsonify(error="导入任务过多（最多 1000 个）"), 400
     imported, skipped = 0, 0
+    to_schedule = []
     with closing(db()) as conn:
         so = int(conn.execute(
             "SELECT COALESCE(MAX(sort_order),0) m FROM tasks").fetchone()["m"] or 0)
+        seen = {(r["name"], r["url"]) for r in conn.execute("SELECT name,url FROM tasks")}
         for t in tasks:
             fields, err = validate_payload(t)
             if err:
                 skipped += 1
                 continue
+            key = (fields["name"], fields["url"])
+            if key in seen:
+                skipped += 1  # 重复导入不翻倍
+                continue
+            seen.add(key)
             now = now_str()
             so += 1
+            enabled = 1 if t.get("enabled", 1) else 0
             cur = conn.execute(
                 "INSERT INTO tasks(name,\"group\",url,method,headers,body,schedule_type,"
                 "interval_minutes,cron_expr,jitter_minutes,timeout_seconds,retries,enabled,sort_order,created_at,updated_at)"
@@ -645,13 +913,15 @@ def import_data():
                 (fields["name"], fields["group"], fields["url"], fields["method"], fields["headers"],
                  fields["body"], fields["schedule_type"], fields["interval_minutes"],
                  fields["cron_expr"], fields["jitter_minutes"], fields["timeout_seconds"],
-                 fields["retries"], 1 if t.get("enabled", 1) else 0, so, now, now),
+                 fields["retries"], enabled, so, now, now),
             )
-            conn.commit()
-            row = conn.execute("SELECT * FROM tasks WHERE id=?", (cur.lastrowid,)).fetchone()
-            if row["enabled"]:
-                schedule_task(row)
+            if enabled:
+                to_schedule.append(dict(fields, id=cur.lastrowid))
             imported += 1
+        # 单事务提交：旧实现逐条 commit + 逐条回查，导入几十个任务要等很久
+        conn.commit()
+    for row in to_schedule:
+        schedule_task_safe(row)
     schedule_mutation_sync()
     return jsonify(ok=True, imported=imported, skipped=skipped)
 
@@ -730,6 +1000,17 @@ def gist_request(method, url, token, payload=None):
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except HTTPError as e:
         return e.code, {}
+
+
+def gist_file_content(j, token):
+    """Gist API 单文件 content 超约 1MB 会截断并带 truncated + raw_url，必须拉全文。"""
+    fobj = ((j or {}).get("files") or {}).get(GIST_FILE) or {}
+    if fobj.get("truncated") and fobj.get("raw_url"):
+        req = urlrequest.Request(fobj["raw_url"], headers={
+            "Authorization": "Bearer %s" % token, "User-Agent": "web-cron"})
+        with _opener.open(req, timeout=30) as resp:
+            return resp.read(16 * 1024 * 1024).decode("utf-8")
+    return fobj.get("content") or ""
 
 
 def gist_api_error(status):
@@ -828,8 +1109,10 @@ def gist_pull_core(now, reason):
         raise GistError("无法访问 GitHub API：%s" % e)
     if status >= 300:
         raise GistError(gist_api_error(status))
-    fobj = ((j or {}).get("files") or {}).get(GIST_FILE) or {}
-    content = fobj.get("content") or ""
+    try:
+        content = gist_file_content(j, g["token"])
+    except Exception as e:
+        raise GistError("读取 Gist 全文失败：%s" % e)
     if not content:
         raise GistError("Gist 中没有找到 %s" % GIST_FILE)
     try:
@@ -899,7 +1182,7 @@ def gist_pull_core(now, reason):
     with closing(db()) as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE enabled=1")]
     for row in rows:
-        schedule_task(row)
+        schedule_task_safe(row)
     save_gist_config(dict(g, baseline_hash=hash_like_local(tasks),
                           synced_at=now, last_result=reason))
     return {"imported": len(prepared), "skipped": skipped}
@@ -908,6 +1191,7 @@ def gist_pull_core(now, reason):
 # ------------------------------------------------------------------ 自动同步（三方对比）
 
 _auto_state = {"running": False, "pending": False, "last_check": 0.0}
+_sync_lock = threading.Lock()
 
 
 def _record_sync(msg):
@@ -944,8 +1228,11 @@ def _auto_sync_once(trigger):
     if status >= 300:
         _record_sync("自动同步失败：" + gist_api_error(status))
         return
-    fobj = ((j or {}).get("files") or {}).get(GIST_FILE) or {}
-    content = fobj.get("content") or ""
+    try:
+        content = gist_file_content(j, g["token"])
+    except Exception as e:
+        _record_sync("自动同步失败：读取 Gist 全文失败：%s" % e)
+        return
     remote_tasks = None
     if content:
         try:
@@ -953,7 +1240,9 @@ def _auto_sync_once(trigger):
             if isinstance(d, dict) and isinstance(d.get("tasks"), list):
                 remote_tasks = d["tasks"]
         except Exception:
-            remote_tasks = None  # 内容坏了按远端为空处理
+            # 内容损坏中止本轮：旧实现按远端为空会反向推送覆盖远端
+            _record_sync("自动同步失败：Gist 内容不是合法 JSON，已跳过")
+            return
     remote_hash = hash_like_local(remote_tasks) if remote_tasks else ""
     with closing(db()) as conn:
         local_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks")]
@@ -972,6 +1261,11 @@ def _auto_sync_once(trigger):
             gist_pull_core(now_s, "已拉取")
         return
 
+    if local_hash == remote_hash:
+        if base != local_hash:
+            save_gist_config(dict(g, baseline_hash=local_hash, synced_at=now_s,
+                                  last_result="已同步"))
+        return
     local_changed = local_hash != base
     remote_changed = remote_hash != base
     if not local_changed and not remote_changed:
@@ -990,12 +1284,12 @@ def _auto_sync_once(trigger):
 
 
 def auto_sync(trigger):
-    """入口：单飞行 + pending 合并；所有异常落状态不外抛"""
-    if _auto_state["running"]:
+    """入口：单飞行 + pending 合并；所有异常落状态不外抛。
+    与手动 push/pull 共用 _sync_lock，避免并发覆盖配置与基线。"""
+    if not _sync_lock.acquire(blocking=False):
         if trigger == "mutation":
             _auto_state["pending"] = True
         return
-    _auto_state["running"] = True
     try:
         while True:
             _auto_state["pending"] = False
@@ -1010,7 +1304,7 @@ def auto_sync(trigger):
                 break
             trigger = "mutation"
     finally:
-        _auto_state["running"] = False
+        _sync_lock.release()
 
 
 def schedule_mutation_sync():
@@ -1021,7 +1315,9 @@ def schedule_mutation_sync():
 @app.get("/api/gist")
 def gist_get():
     g = gist_config()
-    return jsonify(token=g["token"], gist_id=g["gist_id"], auto=g["auto"],
+    return jsonify(token="", token_set=bool(g["token"]),
+                   token_hint=("已设置（…" + g["token"][-4:] + "），留空不修改") if g["token"] else "",
+                   gist_id=g["gist_id"], auto=g["auto"],
                    interval_min=g["interval_min"], synced_at=g["synced_at"],
                    last_result=g["last_result"])
 
@@ -1030,8 +1326,13 @@ def gist_get():
 def gist_put():
     data = request.get_json(force=True, silent=True) or {}
     g = gist_config()
-    g["token"] = str(data.get("token", g["token"]) or "").strip()
-    g["gist_id"] = str(data.get("gist_id", g["gist_id"]) or "").strip()
+    new_token = str(data.get("token") or "").strip()
+    if new_token:
+        g["token"] = new_token  # 留空 = 不修改已保存的 Token
+    new_gist_id = str(data.get("gist_id", g["gist_id"]) or "").strip()
+    if new_gist_id != g["gist_id"]:
+        g["baseline_hash"] = ""  # 换 Gist 重置同步基线
+    g["gist_id"] = new_gist_id
     if "auto" in data:
         g["auto"] = 1 if data.get("auto") else 0
     if "interval_min" in data:
@@ -1046,7 +1347,8 @@ def gist_put():
 @app.post("/api/gist/push")
 def gist_push():
     try:
-        r = gist_push_core(now_str(), "手动上传")
+        with _sync_lock:
+            r = gist_push_core(now_str(), "手动上传")
     except GistError as e:
         return jsonify(error=str(e)), 502
     return jsonify(ok=True, created=r["action"] == "created", gist_id=r["gist_id"],
@@ -1056,7 +1358,8 @@ def gist_push():
 @app.post("/api/gist/pull")
 def gist_pull():
     try:
-        r = gist_pull_core(now_str(), "手动下载恢复")
+        with _sync_lock:
+            r = gist_pull_core(now_str(), "手动下载恢复")
     except GistError as e:
         return jsonify(error=str(e)), 502
     return jsonify(ok=True, imported=r["imported"], skipped=r["skipped"])

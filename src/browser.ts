@@ -89,11 +89,26 @@ export async function detectBrowser(): Promise<void> {
   }
 }
 
+let launching: Promise<any> | null = null;
 async function ensureBrowser(): Promise<any> {
   if (!state.capable) throw new Error(state.reason || "浏览器不可用");
   if (!browser) {
-    browser = await launch();
-    state.running = true;
+    // 单飞行启动：并发任务同时发现 browser=null 时只 launch 一个，
+    // 旧实现各起一个、后者覆盖引用，前者 Chromium 进程永久泄漏。
+    if (!launching) {
+      launching = launch()
+        .then((b) => {
+          browser = b;
+          state.running = true;
+          // Chromium 崩溃后置空自愈，否则僵尸对象让浏览器模式一直坏到重启
+          b.on?.("disconnected", () => {
+            if (browser === b) { browser = null; state.running = false; }
+          });
+          return b;
+        })
+        .finally(() => { launching = null; });
+    }
+    await launching;
   }
   if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
   return browser;
@@ -103,9 +118,10 @@ function armIdle(): void {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(async () => {
     if (active > 0 || waiters.length > 0) return;
-    try { await browser?.close(); } catch { /* ignore */ }
-    browser = null;
+    const b = browser;
+    browser = null; // 先置空，关闭期间新任务会重新 launch 而非拿到正在关的实例
     state.running = false;
+    try { await b?.close(); } catch { /* ignore */ }
   }, IDLE_TTL);
   idleTimer.unref();
 }
@@ -153,9 +169,11 @@ async function readStorageState(taskId: number): Promise<any | undefined> {
 async function writeStorageState(context: any, taskId: number): Promise<void> {
   try {
     const st = await context.storageState();
+    const text = JSON.stringify(st);
+    if (text.length > 2 * 1024 * 1024) return; // 站点塞爆 localStorage 时不落盘
     const p = path.join(profilesDir(), `task_${taskId}.json`);
     const tmp = p + ".tmp";
-    await fs.writeFile(tmp, JSON.stringify(st), "utf8");
+    await fs.writeFile(tmp, text, "utf8");
     await fs.rename(tmp, p);
   } catch (e) {
     console.warn("[browser] storageState 写入失败 task " + taskId + ": " + String(e));
@@ -171,7 +189,11 @@ async function runAssert(page: any, expr: string): Promise<{ pass: boolean; erro
       const body = await page.evaluate(() => document.body ? document.body.innerText : "");
       pass = String(body).indexOf(needle) >= 0;
     } else if (expr.startsWith("js:")) {
-      pass = Boolean(await page.evaluate(expr.slice(3)));
+      // 死循环页面会让 evaluate 永不返回，套 5 秒超时
+      pass = Boolean(await Promise.race([
+        page.evaluate(expr.slice(3)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("断言执行超时")), 5000)),
+      ]));
     } else {
       const sel = expr.startsWith("selector:") ? expr.slice(9) : expr;
       pass = (await page.locator(sel).count()) > 0;
@@ -191,6 +213,26 @@ function baseResult(): ExecResult {
 }
 
 export async function executeBrowser(task: Task): Promise<ExecResult> {
+  // 总时限兜底：goto/等选择器/唤醒/dwell/断言各自计时，叠加可远超
+  // timeout_seconds；超限强制结束，不让任务永久 running 占死信号量。
+  const capMs = task.timeout_seconds * 1000 + (task.browser_dwell_ms || 0) + 30000;
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<ExecResult>((resolve) => {
+    timer = setTimeout(() => {
+      const r = baseResult();
+      r.error = "浏览器执行超时（总时限 " + Math.round(capMs / 1000) + "s）";
+      r.duration_ms = capMs;
+      resolve(r);
+    }, capMs);
+  });
+  try {
+    return await Promise.race([executeBrowserInner(task), deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function executeBrowserInner(task: Task): Promise<ExecResult> {
   const r = baseResult();
   const t0 = performance.now();
   await acquire();
@@ -219,7 +261,15 @@ export async function executeBrowser(task: Task): Promise<ExecResult> {
     const storage = await readStorageState(task.id);
     if (storage) opts.storageState = storage;
 
-    context = await b.newContext(opts);
+    try {
+      context = await b.newContext(opts);
+    } catch (e) {
+      if (!storage) throw e;
+      // profile 形状损坏会让任务永久失败：隔离坏文件并无状态重试一次
+      await fs.unlink(path.join(profilesDir(), `task_${task.id}.json`)).catch(() => undefined);
+      delete opts.storageState;
+      context = await b.newContext(opts);
+    }
     await context.addInitScript(STEALTH_SCRIPT);
     await context.addInitScript(uaDataInitScript(identity));
     const page = await context.newPage();

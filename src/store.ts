@@ -108,27 +108,53 @@ export function initStore(): void {
   if (fsSync.existsSync(FILE)) {
     try {
       const raw = JSON.parse(fsSync.readFileSync(FILE, "utf8"));
-      const tasks: Task[] = Array.isArray(raw.tasks) ? raw.tasks.map(normalizeTask) : [];
-      const history: HistoryEntry[] = Array.isArray(raw.history) ? raw.history.map(normalizeHistory) : [];
+      const seenIds = new Set<number>();
+      const tasks: Task[] = (Array.isArray(raw.tasks) ? raw.tasks.map(normalizeTask) : [])
+        .filter((t: Task) => t.id > 0 && !seenIds.has(t.id) && (seenIds.add(t.id), true));
+      const alive = new Set(tasks.map((t) => t.id));
+      // 启动即清孤儿历史并按每任务上限裁剪（历史版本/竞态遗留）
+      let history: HistoryEntry[] = (Array.isArray(raw.history) ? raw.history.map(normalizeHistory) : [])
+        .filter((h: HistoryEntry) => alive.has(h.task_id));
+      const keepCount = new Map<number, number>();
+      history = history.reverse().filter((h) => {
+        const n = (keepCount.get(h.task_id) || 0) + 1;
+        keepCount.set(h.task_id, n);
+        return n <= HISTORY_KEEP;
+      }).reverse();
       const sshKeys: SshKey[] = Array.isArray(raw.sshKeys)
         ? raw.sshKeys.map(normalizeSshKey).filter((k: SshKey) => k.id && k.name)
         : [];
+      // enabled 但 next_run_at 为空/非法（旧数据遗留）重算，否则永远不执行
+      for (const t of tasks) {
+        if (t.enabled && (!t.next_run_at || !Number.isFinite(t.next_run_at))) {
+          try { t.next_run_at = computeNextRun(t, Date.now(), TZ); } catch { t.next_run_at = null; }
+        }
+      }
       data = {
         version: 1,
-        seqTask: Number(raw.seqTask) || tasks.reduce((m, t) => Math.max(m, t.id), 0),
-        seqHistory: Number(raw.seqHistory) || history.reduce((m, h) => Math.max(m, h.id), 0),
-        seqKey: Number(raw.seqKey) || sshKeys.reduce((m, k) => Math.max(m, k.id), 0),
+        // 序号取「存量与现有最大 id」的较大者，防手改/半恢复后生成重复 id
+        seqTask: Math.max(Number(raw.seqTask) || 0, tasks.reduce((m, t) => Math.max(m, t.id), 0)),
+        seqHistory: Math.max(Number(raw.seqHistory) || 0, history.reduce((m, h) => Math.max(m, h.id), 0)),
+        seqKey: Math.max(Number(raw.seqKey) || 0, sshKeys.reduce((m, k) => Math.max(m, k.id), 0)),
         tasks, history, sshKeys,
         gist: normalizeGist(raw.gist),
       };
     } catch (e) {
-      // 文件损坏时不静默丢数据：备份后从空库启动
+      // 文件损坏时不静默丢数据：备份后从空库启动；备份含凭据，只保留最近一份
       const bak = FILE + ".corrupt." + Date.now();
       fsSync.copyFileSync(FILE, bak);
+      try {
+        for (const name of fsSync.readdirSync(DATA_DIR)) {
+          if (name.startsWith("store.json.corrupt.") && path.join(DATA_DIR, name) !== bak) {
+            fsSync.unlinkSync(path.join(DATA_DIR, name));
+          }
+        }
+      } catch { /* 忽略 */ }
       console.error("[store] store.json 解析失败，已备份到 " + bak + "，从空库启动:", String(e));
       data = empty();
     }
   }
+  try { fsSync.unlinkSync(FILE + ".tmp"); } catch { /* 无残留 */ }
   console.log(`[store] ${FILE} · ${data.tasks.length} 个任务 / ${data.history.length} 条历史`);
 }
 
@@ -136,31 +162,46 @@ export function read(): StoreData {
   return data;
 }
 
-async function persist(): Promise<void> {
+async function persist(draft: StoreData): Promise<void> {
   const tmp = FILE + ".tmp";
   const fh = await fs.open(tmp, "w");
   try {
-    await fh.writeFile(JSON.stringify(data), "utf8");
+    await fh.writeFile(JSON.stringify(draft), "utf8");
     await fh.sync();
   } finally {
     await fh.close();
   }
   await fs.rename(tmp, FILE);
+  // rename 后 fsync 目录，断电时目录项才保证落盘
+  try {
+    const dh = await fs.open(DATA_DIR, "r");
+    try { await dh.sync(); } finally { await dh.close(); }
+  } catch { /* 某些文件系统不支持，忽略 */ }
+}
+
+// 关机时等写队列排空，避免已确认的修改丢在半路
+export function drainStore(): Promise<unknown> {
+  return queue;
 }
 
 // 串行化所有写操作；fn 抛错时回滚内存快照，不落盘
 export function mutate<T>(fn: (d: StoreData) => T | Promise<T>): Promise<T> {
   const job = queue.then(async () => {
     const snapshot = data;
+    // history 条目从不原地修改（只增删），浅拷贝数组即可；旧实现逐条拷贝
+    // 全部历史（任务数×200 条），每次启停/执行都要白拷一遍。
+    // sshKeys / gist 会被原地改，必须深一层拷贝，否则抛错回滚不干净。
     const draft: StoreData = {
       ...data,
       tasks: data.tasks.map((t) => ({ ...t })),
-      history: data.history.map((h) => ({ ...h })),
+      history: data.history.slice(),
+      sshKeys: data.sshKeys.map((k) => ({ ...k })),
+      gist: { ...data.gist },
     };
     try {
       const r = await fn(draft);
+      await persist(draft); // 先落盘成功再切换内存，读请求不会看到未持久化数据
       data = draft;
-      await persist();
       return r;
     } catch (e) {
       data = snapshot;
@@ -177,34 +218,110 @@ export function getTask(id: number): Task | undefined {
 
 export function stats(): StoreStats {
   const since = Date.now() - 86400000;
-  const h = data.history.filter((x) => x.run_at >= since);
+  let runs24 = 0, ok24 = 0, enabled = 0;
+  for (const t of data.tasks) if (t.enabled === 1) enabled++;
+  for (const x of data.history) {
+    if (x.run_at >= since) { runs24++; if (x.ok === 1) ok24++; }
+  }
   return {
     tasks: data.tasks.length,
-    enabled: data.tasks.filter((t) => t.enabled === 1).length,
-    runs24: h.length,
-    rate24: h.length ? Math.round((h.filter((x) => x.ok === 1).length * 1000) / h.length) / 10 : null,
+    enabled,
+    runs24,
+    rate24: runs24 ? Math.round((ok24 * 1000) / runs24) / 10 : null,
   };
 }
 
-export function insertHistory(d: StoreData, entry: Omit<HistoryEntry, "id">): void {
+// 返回因超限被裁掉的历史条目引用的截图文件名，调用方负责删文件，
+// 否则截图只增不减、磁盘上全是无主文件。
+export function insertHistory(d: StoreData, entry: Omit<HistoryEntry, "id">): string[] {
   d.seqHistory += 1;
   d.history.push({ id: d.seqHistory, ...entry });
-  // 每任务仅保留最近 HISTORY_KEEP 条
+  // 每任务仅保留最近 HISTORY_KEEP 条：从尾部计数、一次性重建数组，
+  // 避免旧实现逐条 splice 的 O(n^2) 搬移。
   const keep = new Map<number, number>();
+  const kept: HistoryEntry[] = [];
+  const droppedShots: string[] = [];
   for (let i = d.history.length - 1; i >= 0; i--) {
     const h = d.history[i];
     const n = (keep.get(h.task_id) || 0) + 1;
     keep.set(h.task_id, n);
-    if (n > HISTORY_KEEP) d.history.splice(i, 1);
+    if (n <= HISTORY_KEEP) kept.push(h);
+    else if (h.screenshot) droppedShots.push(h.screenshot);
   }
+  kept.reverse();
+  d.history = kept;
+  return droppedShots;
 }
 
 export function historyFor(taskId: number, limit: number): HistoryEntry[] {
-  return data.history
-    .filter((h) => h.task_id === taskId)
-    .sort((a, b) => b.id - a.id)
-    .slice(0, limit);
+  // history 按 id 递增追加，倒序收集即可，不必每次全量排序
+  const out: HistoryEntry[] = [];
+  for (let i = data.history.length - 1; i >= 0 && out.length < limit; i--) {
+    if (data.history[i].task_id === taskId) out.push(data.history[i]);
+  }
+  return out;
 }
 
 export function profilesDir(): string { return path.join(DATA_DIR, "profiles"); }
 export function screenshotsDir(): string { return path.join(DATA_DIR, "screenshots"); }
+
+const SHOT_RE = /^task_\d+_\d+\.png$/;
+
+// 删除指定截图文件（文件名严格白名单，防路径穿越）；失败静默，孤儿清扫会兜底
+export async function removeScreenshots(names: string[]): Promise<void> {
+  await Promise.all(names
+    .filter((n) => SHOT_RE.test(n))
+    .map((n) => fs.unlink(path.join(screenshotsDir(), n)).catch(() => undefined)));
+}
+
+// 任务删除时连带清理它的浏览器 profile（Cookie/localStorage）与全部截图。
+// 旧实现只删任务与历史记录，profile 和截图永久留在磁盘上。
+export async function removeTaskArtifacts(taskId: number, shotNames: string[]): Promise<void> {
+  await removeScreenshots(shotNames);
+  await Promise.all([
+    fs.unlink(path.join(profilesDir(), `task_${taskId}.json`)).catch(() => undefined),
+    fs.unlink(path.join(profilesDir(), `task_${taskId}.json.tmp`)).catch(() => undefined),
+  ]);
+}
+
+// 孤儿清扫：删掉不被任何现存历史引用的截图、不属于任何现存任务的 profile，
+// 以及崩溃残留的 .tmp。启动时与 Gist 拉取覆盖后各跑一次，
+// 覆盖历史版本遗留、执行中删任务、store 损坏重建等所有残留路径。
+export async function sweepOrphanArtifacts(): Promise<{ screenshots: number; profiles: number }> {
+  const alive = new Set(data.tasks.map((t) => t.id));
+  const referenced = new Set(data.history.map((h) => h.screenshot).filter(Boolean));
+  let shots = 0, profiles = 0;
+  // 只删 10 分钟前的文件：正在执行的任务截图已落盘但 history 未插入时
+  // 尚不被引用，清扫不能把在途文件删掉；profile 的 .tmp 同理。
+  const cutoff = Date.now() - 10 * 60000;
+  const oldEnough = async (p: string) => {
+    try { return (await fs.stat(p)).mtimeMs < cutoff; } catch { return false; }
+  };
+  try {
+    for (const name of await fs.readdir(screenshotsDir())) {
+      if ((SHOT_RE.test(name) && !referenced.has(name)) || name.endsWith(".tmp")) {
+        const p = path.join(screenshotsDir(), name);
+        if (await oldEnough(p)) {
+          await fs.unlink(p).catch(() => undefined);
+          shots++;
+        }
+      }
+    }
+  } catch { /* 目录不存在等，忽略 */ }
+  try {
+    for (const name of await fs.readdir(profilesDir())) {
+      const m = name.match(/^task_(\d+)\.json(\.tmp)?$/);
+      if (m && (!alive.has(Number(m[1])) || m[2])) {
+        const p = path.join(profilesDir(), name);
+        if (await oldEnough(p)) {
+          await fs.unlink(p).catch(() => undefined);
+          profiles++;
+        }
+      }
+    }
+  } catch { /* 忽略 */ }
+  if (shots || profiles) {
+    console.log(`[store] 孤儿清扫：删除截图 ${shots} 个、profile ${profiles} 个`);
+  }
+  return { screenshots: shots, profiles };
+}

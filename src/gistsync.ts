@@ -8,7 +8,7 @@
 // 指纹只算任务配置字段，排除 id / 执行统计 / 时间戳等易变字段，任务跑一次不会被误判为修改。
 import { createHash } from "node:crypto";
 import { computeNextRun } from "./cron.js";
-import { read, mutate, makeTask, taskDefaults, normalizeSshKey } from "./store.js";
+import { read, mutate, makeTask, taskDefaults, normalizeSshKey, sweepOrphanArtifacts } from "./store.js";
 import { validateTask, type TaskFields } from "./validate.js";
 import type { Task, StoreData, SshKey } from "./types.js";
 
@@ -76,7 +76,7 @@ function canonicalKeys(keys: KeyFingerprint[]): unknown[] {
 // Gist 上的原始密钥 JSON 用同一套规范化，保证两侧指纹可比
 function canonicalRemoteKeys(rawKeys: any[]): KeyFingerprint[] {
   const list: KeyFingerprint[] = [];
-  for (const rk of Array.isArray(rawKeys) ? rawKeys : []) {
+  for (const rk of rawKeys) {
     const k = rk && typeof rk === "object" ? rk : {};
     const n = normKey(k.name, k.private_key, k.passphrase);
     if (n.name) list.push(n);
@@ -129,6 +129,21 @@ async function gistError(r: Response): Promise<string> {
   return "GitHub API HTTP " + r.status;
 }
 
+// GitHub Gist API 单文件 content 超过约 1MB 会截断并带 truncated + raw_url，
+// 必须走 raw_url 拉全文，否则 JSON 解析失败、自动同步还会误判远端为空反向覆盖。
+async function gistFileContent(j: any, token: string): Promise<string> {
+  const f = j?.files?.[GIST_FILE];
+  if (!f) return "";
+  if (f.truncated && f.raw_url) {
+    const r = await fetch(f.raw_url, {
+      headers: gistHeaders(token), signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+    if (!r.ok) throw new Error("读取 Gist 全文失败: HTTP " + r.status);
+    return await r.text();
+  }
+  return typeof f.content === "string" ? f.content : "";
+}
+
 async function setGist(patch: Partial<ReturnType<typeof gistConfig>>): Promise<void> {
   await mutate((st) => { Object.assign(st.gist, patch); });
 }
@@ -143,8 +158,19 @@ export interface SyncOutcome {
   html_url?: string;
 }
 
+// 手动推/拉与自动同步共用单飞行锁，排队执行，避免并发覆盖配置与基线
+let syncChain: Promise<unknown> = Promise.resolve();
+function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = syncChain.then(fn, fn);
+  syncChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 // 上传：无 gist_id 时自动创建私密 Gist 并把 id 回写到本地配置
-export async function pushCore(now: number, reason: string): Promise<SyncOutcome> {
+export function pushCore(now: number, reason: string): Promise<SyncOutcome> {
+  return withSyncLock(() => pushCoreInner(now, reason));
+}
+async function pushCoreInner(now: number, reason: string): Promise<SyncOutcome> {
   const g = gistConfig();
   if (!g.token) throw new Error("请先填写 GitHub Token（ghp_ xxx）");
   const tasks = read().tasks;
@@ -183,33 +209,42 @@ export async function pushCore(now: number, reason: string): Promise<SyncOutcome
   return { action: g.gist_id ? "pushed" : "created", gist_id, html_url: j.html_url || "" };
 }
 
-// 密钥合并：按名称 upsert（配置以 Gist 为准），本地多余密钥保留不删（避免误删本机专用密钥）。
-// 返回新增数量；调用方需在 mutate 草稿里执行（draft 与活动数据的 sshKeys 同引用，本函数
-// 先浅拷贝切出来再改，失败回滚不受影响）。
-export function mergeRemoteKeys(store: StoreData, rawKeys: any[], now: number): number {
+// 密钥合并：以 Gist 集合为准整体替换（同名沿用本地 id）。
+// 旧实现保留本地多余密钥，导致在一台机器删掉的私钥会被另一台推回 Gist 复活；
+// 拉取要么是用户手动覆盖、要么是自动同步确认本地未改时才发生，整体替换安全。
+// 返回新增数量；调用方需在 mutate 草稿里执行。
+export function mergeRemoteKeys(store: StoreData, rawKeys: any, now: number): number {
+  // 远端缺 sshKeys 字段（旧版本推送）时不动本地密钥；字段存在（含空数组）才以远端为准
+  if (!Array.isArray(rawKeys)) return 0;
   let added = 0;
-  store.sshKeys = store.sshKeys.map((k) => ({ ...k }));
+  const localByName = new Map(store.sshKeys.map((k) => [k.name, k]));
+  const next: SshKey[] = [];
+  const seen = new Set<string>();
   for (const rk of Array.isArray(rawKeys) ? rawKeys : []) {
     const k = normalizeSshKey(rk);
-    if (!k.name || !k.private_key) continue;
-    const hit = store.sshKeys.find((x) => x.name === k.name);
+    if (!k.name || !k.private_key || seen.has(k.name)) continue;
+    seen.add(k.name);
+    const hit = localByName.get(k.name);
     if (hit) {
-      hit.private_key = k.private_key;
-      hit.passphrase = k.passphrase;
+      next.push({ ...hit, private_key: k.private_key, passphrase: k.passphrase });
     } else {
       store.seqKey += 1;
-      store.sshKeys.push({ id: store.seqKey, name: k.name, private_key: k.private_key,
+      next.push({ id: store.seqKey, name: k.name, private_key: k.private_key,
         passphrase: k.passphrase, created_at: now });
       added++;
     }
   }
+  store.sshKeys = next;
   return added;
 }
 
 // 下载：智能合并。名称+URL 相同的老任务原位更新（沿用 id 与执行日志，统计/创建时间保留），
 // 其余按 Gist 新建（全新 id 续号）；被替换任务留下的孤儿日志一并清理。
 // 拉取后本地任务配置与 Gist 完全一致，基线指纹成立，不会引发无谓的反向推送。
-export async function pullCore(now: number, reason: string): Promise<SyncOutcome> {
+export function pullCore(now: number, reason: string): Promise<SyncOutcome> {
+  return withSyncLock(() => pullCoreInner(now, reason));
+}
+async function pullCoreInner(now: number, reason: string): Promise<SyncOutcome> {
   const g = gistConfig();
   if (!g.token) throw new Error("请先填写 GitHub Token（ghp_ xxx）");
   if (!g.gist_id) throw new Error("还没有 Gist ID，可先执行「上传到 Gist」自动创建");
@@ -223,8 +258,8 @@ export async function pullCore(now: number, reason: string): Promise<SyncOutcome
   }
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json() as any;
-  const content = j?.files?.[GIST_FILE]?.content;
-  if (typeof content !== "string" || !content) throw new Error(`Gist 中没有找到 ${GIST_FILE}`);
+  const content = await gistFileContent(j, g.token);
+  if (!content) throw new Error(`Gist 中没有找到 ${GIST_FILE}`);
   let d: any;
   try { d = JSON.parse(content); } catch { throw new Error("Gist 备份内容不是合法 JSON"); }
   const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
@@ -260,12 +295,17 @@ export async function pullCore(now: number, reason: string): Promise<SyncOutcome
       }
       imported++;
     }
+    // 远端条目全部校验失败时中止，绝不能把本地任务清空（内容损坏/三版共用
+    // 一个 Gist 且条目不兼容时最容易触发）；抛错触发 mutate 回滚，不落盘。
+    if (imported === 0) throw new Error("Gist 备份中没有可导入的任务，已取消拉取");
     store.tasks = nextTasks;
     mergeRemoteKeys(store, d?.sshKeys, now);
     // 清理孤儿日志：不被任何现存任务引用的历史（含历史拉取遗留的）一次性扫掉
     const alive = new Set(nextTasks.map((t) => t.id));
     store.history = store.history.filter((h) => alive.has(h.task_id));
   });
+  // 被替换/删除任务的截图与 profile 一并清掉
+  await sweepOrphanArtifacts().catch(() => undefined);
   await setGist({
     baseline_hash: hashLikeLocal(tasks, Array.isArray(d?.sshKeys) ? d.sshKeys : []),
     synced_at: now, last_result: reason,
@@ -281,6 +321,7 @@ let lastCheckAt = 0;
 let checkTimer: NodeJS.Timeout | null = null;
 
 async function recordResult(msg: string): Promise<void> {
+  if (gistConfig().last_result === msg) return; // 冲突等状态每轮重复时不反复全量落盘
   await setGist({ synced_at: Date.now(), last_result: msg });
 }
 
@@ -312,13 +353,23 @@ async function autoSyncOnce(trigger: "mutation" | "timer"): Promise<string | nul
   const j = await resp.json() as any;
   let remoteTasks: any[] | null = null;
   let remoteKeys: any[] = [];
-  const content = j?.files?.[GIST_FILE]?.content;
-  if (typeof content === "string" && content) {
+  let content = "";
+  try {
+    content = await gistFileContent(j, g.token);
+  } catch (e: any) {
+    await recordResult("自动同步失败：" + String(e?.message || e));
+    return null;
+  }
+  if (content) {
     try {
       const d = JSON.parse(content);
       if (Array.isArray(d?.tasks)) remoteTasks = d.tasks;
       if (Array.isArray(d?.sshKeys)) remoteKeys = d.sshKeys;
-    } catch { /* 内容坏了按远端为空处理 */ }
+    } catch {
+      // 内容损坏必须中止本轮：旧实现按远端为空处理，会反向推送覆盖远端
+      await recordResult("自动同步失败：Gist 内容不是合法 JSON，已跳过");
+      return null;
+    }
   }
   const remoteHash = remoteTasks && remoteTasks.length
     ? hashLikeLocal(remoteTasks, remoteKeys) : "";
@@ -342,6 +393,14 @@ async function autoSyncOnce(trigger: "mutation" | "timer"): Promise<string | nul
     return "pulled";
   }
 
+  if (localHash === remoteHash) {
+    // 两边已一致但基线旧（如上次推成功后写基线失败）：直接对齐基线，
+    // 否则会被误判为「两边都改」永久冲突。
+    if (base !== localHash) {
+      await setGist({ baseline_hash: localHash, synced_at: now, last_result: "已同步" });
+    }
+    return "same";
+  }
   const localChanged = localHash !== base;
   const remoteChanged = remoteHash !== base;
   if (!localChanged && !remoteChanged) return "same";

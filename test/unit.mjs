@@ -86,6 +86,44 @@ t("computeNextRun 每天 9 点跨日", () => {
   const next = computeNextRun({ schedule_type: "cron", cron_expr: "0 9 * * *" }, after, "Asia/Shanghai");
   assert.ok(fmtTs(next, "Asia/Shanghai").includes("2026-11-06 09:00"), fmtTs(next, "Asia/Shanghai"));
 });
+t("computeNextRun 低频 cron（每周）与 DST 跳变", () => {
+  // 每周一 09:00 上海：从周四算起跨 4 天扫描
+  const thu = Date.UTC(2026, 10, 5, 2, 0, 0); // 2026-11-05 周四 10:00 CST
+  const mon = computeNextRun({ schedule_type: "cron", cron_expr: "0 9 * * 1" }, thu, "Asia/Shanghai");
+  assert.ok(fmtTs(mon, "Asia/Shanghai").includes("2026-11-09 09:00"), fmtTs(mon, "Asia/Shanghai"));
+  // 纽约春令时：2026-03-08 02:30 不存在，应跳到 03-09 02:30 EDT = 06:30Z
+  const spring = computeNextRun(
+    { schedule_type: "cron", cron_expr: "30 2 * * *" },
+    Date.parse("2026-03-07T12:00:00Z"), "America/New_York");
+  assert.equal(new Date(spring).toISOString(), "2026-03-09T06:30:00.000Z");
+  // 纽约秋令时：2026-11-01 01:30 出现两次，第一次过后应命中第二次（EST）= 06:30Z
+  const fall = computeNextRun(
+    { schedule_type: "cron", cron_expr: "30 1 * * *" },
+    Date.parse("2026-11-01T05:45:00Z"), "America/New_York");
+  assert.equal(new Date(fall).toISOString(), "2026-11-01T06:30:00.000Z");
+});
+t("validateCron 拒绝越界/零步长/不存在的日期组合", () => {
+  for (const e of ["99 * * * *", "*/0 * * * *", "5-2 * * * *", "0 0 31 2 *", "0 0 * 13 *", "* * * * 8"]) {
+    assert.throws(() => validateCron(e), e);
+  }
+  assert.equal(validateCron("0 0 29 2 *"), true);
+});
+t("computeNextRun 月度/年度低频 cron 不再伪造明天", () => {
+  const after = Date.parse("2026-12-21T00:00:00Z");
+  const yearly = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 1 1 *" }, after, "Asia/Shanghai");
+  assert.ok(fmtTs(yearly, "Asia/Shanghai").includes("2027-01-01 00:00"), fmtTs(yearly, "Asia/Shanghai"));
+  const monthly = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 1 * *" }, after, "Asia/Shanghai");
+  assert.ok(fmtTs(monthly, "Asia/Shanghai").includes("2027-01-01 00:00"), fmtTs(monthly, "Asia/Shanghai"));
+  const leap = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 29 2 *" },
+    Date.parse("2025-03-01T00:00:00Z"), "Asia/Shanghai");
+  assert.ok(fmtTs(leap, "Asia/Shanghai").includes("2028-02-29 00:00"), fmtTs(leap, "Asia/Shanghai"));
+});
+t("matchField 非法片段不匹配且不抛错", () => {
+  assert.equal(matchField("abc", 1, 0, 59), false);
+  assert.equal(matchField("5-2", 3, 0, 59), false);
+  assert.equal(matchField("*/0", 0, 0, 59), false);
+  assert.equal(matchField("", 0, 0, 59), false);
+});
 t("fmtTs 输出可排序格式", () => {
   const s = fmtTs(Date.UTC(2026, 10, 5, 1, 2, 3), "UTC");
   assert.match(s, /^2026-11-05 01:02:03$/);
@@ -291,10 +329,10 @@ t("mergeRemoteKeys：新密钥续号插入，同名更新内容沿用 id", () =>
   assert.deepEqual(s.sshKeys.map((k) => [k.id, k.name, k.private_key, k.passphrase]),
     [[1, "a", "K2", "p"]]);
 });
-t("mergeRemoteKeys：本地多余密钥保留；非法条目跳过", () => {
+t("mergeRemoteKeys：以远端集合为准，本地多余密钥删除（删除可传播）；非法条目跳过", () => {
   const s = { sshKeys: [{ id: 5, name: "local-only", private_key: "L", passphrase: "", created_at: 1 }], seqKey: 5 };
   mergeRemoteKeys(s, [{ name: "a", private_key: "K1" }, { name: "", private_key: "x" }, "junk"], 100);
-  assert.deepEqual(s.sshKeys.map((k) => k.name), ["local-only", "a"]);
+  assert.deepEqual(s.sshKeys.map((k) => k.name), ["a"]);
   assert.equal(s.seqKey, 6);
 });
 t("mergeRemoteKeys：空/缺 sshKeys 字段不动本地密钥（对端旧版本推送场景）", () => {

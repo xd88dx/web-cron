@@ -92,6 +92,36 @@ t("computeNextRun: cron 每 5 分钟 / 每天 9:00 上海", () => {
   );
 });
 
+t("computeNextRun: 低频 cron（每周）与 DST 跳变", () => {
+  const thu = Date.UTC(2026, 10, 5, 2, 0, 0); // 2026-11-05 周四 10:00 CST
+  const mon = computeNextRun({ schedule_type: "cron", cron_expr: "0 9 * * 1" }, thu, "Asia/Shanghai");
+  assert.ok(fmtTs(mon, "Asia/Shanghai").includes("2026-11-09 09:00"), fmtTs(mon, "Asia/Shanghai"));
+  const spring = computeNextRun(
+    { schedule_type: "cron", cron_expr: "30 2 * * *" },
+    Date.parse("2026-03-07T12:00:00Z"), "America/New_York");
+  assert.equal(new Date(spring).toISOString(), "2026-03-09T06:30:00.000Z");
+  const fall = computeNextRun(
+    { schedule_type: "cron", cron_expr: "30 1 * * *" },
+    Date.parse("2026-11-01T05:45:00Z"), "America/New_York");
+  assert.equal(new Date(fall).toISOString(), "2026-11-01T06:30:00.000Z");
+});
+
+t("validateCron: 拒绝越界/零步长/不存在的日期组合", () => {
+  for (const e of ["99 * * * *", "*/0 * * * *", "5-2 * * * *", "0 0 31 2 *", "0 0 * 13 *", "* * * * 8"]) {
+    assert.throws(() => validateCron(e), e);
+  }
+  assert.equal(validateCron("0 0 29 2 *"), true);
+});
+
+t("computeNextRun: 月度/年度低频 cron 不再伪造明天", () => {
+  const after = Date.parse("2026-12-21T00:00:00Z");
+  const yearly = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 1 1 *" }, after, "Asia/Shanghai");
+  assert.ok(fmtTs(yearly, "Asia/Shanghai").includes("2027-01-01 00:00"), fmtTs(yearly, "Asia/Shanghai"));
+  const leap = computeNextRun({ schedule_type: "cron", cron_expr: "0 0 29 2 *" },
+    Date.parse("2025-03-01T00:00:00Z"), "Asia/Shanghai");
+  assert.ok(fmtTs(leap, "Asia/Shanghai").includes("2028-02-29 00:00"), fmtTs(leap, "Asia/Shanghai"));
+});
+
 t("fmtTs: 按指定时区格式化", () => {
   const s = fmtTs(Date.parse("2026-11-05T01:00:00Z"), "Asia/Shanghai");
   assert.match(s, /09:00:00/);

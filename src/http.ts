@@ -55,7 +55,25 @@ export async function doHttp(task: Task): Promise<ExecResult> {
     });
     r.status_code = resp.status;
     r.final_url = resp.url || task.url;
-    const text = await resp.text();
+    // 流式限量读取：只保留前 256KB 即取消，防大响应/解压炸弹把进程 OOM
+    // （snippet 只需 2000 字，标题与挑战判定 256KB 足够）
+    let text = "";
+    if (resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+        if (total >= 262144) {
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+      }
+      text += decoder.decode();
+    }
     r.snippet = text.slice(0, 2000);
     r.page_title = extractTitle(text);
     r.challenge = looksLikeChallenge(r.snippet) || looksLikeChallenge(r.page_title);

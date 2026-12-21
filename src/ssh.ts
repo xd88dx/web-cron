@@ -67,11 +67,17 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
   const conn = new Client();
   let timedOut = false;
   // 总超时：连接 + 认证 + 命令执行全程共享（与 ConnectTimeout 语义对齐）
+  let rejectExec: ((e: Error) => void) | null = null;
   const timer = setTimeout(() => {
     timedOut = true;
     r.error = "timeout";
+    // 强制销毁连接并让等待中的 Promise 落定：只 conn.end() 时对端不关
+    // channel 会让 doSsh 永不返回，任务永久卡在 running。
+    try { (conn as any).destroy?.(); } catch { /* noop */ }
     try { conn.end(); } catch { /* noop */ }
+    if (rejectExec) rejectExec(new Error("timeout"));
   }, timeoutMs);
+  conn.on("error", () => { /* 常驻监听，防 ready 后二次 error 崩进程 */ });
   try {
     const auth = resolveSshAuth(task, keys);
     await new Promise<void>((resolve, reject) => {
@@ -92,6 +98,7 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
     });
     const res = await new Promise<{ code: number | null; out: string; err: string }>(
       (resolve, reject) => {
+        rejectExec = reject;
         const clean = stripSurroundingQuotes(task.ssh_command);
         const cmd = task.ssh_random_noop ? decorateSshCommand(clean) : clean;
         if (task.ssh_random_noop) r.note = "SSH 命令（已随机附加 no-op 前缀）";

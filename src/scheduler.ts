@@ -6,12 +6,26 @@ import { computeNextRun } from "./cron.js";
 import { doHttp, shouldFallback } from "./http.js";
 import { doSsh } from "./ssh.js";
 import { browserState, executeBrowser } from "./browser.js";
-import { mutate, read, insertHistory, getTask } from "./store.js";
+import { mutate, read, insertHistory, getTask, removeScreenshots, removeTaskArtifacts } from "./store.js";
 import type { Task, ExecResult } from "./types.js";
 
 const TZ = process.env.APP_TIMEZONE || "Asia/Shanghai";
 const TICK_MS = 5000;
 const running = new Set<number>();
+// 全局执行并发上限：浏览器另有信号量，HTTP/SSH 到期扎堆时不无限开连接
+const MAX_CONCURRENT = Math.max(1, parseInt(process.env.MAX_CONCURRENT_TASKS || "10", 10) || 10);
+let activeExec = 0;
+const execWaiters: Array<() => void> = [];
+async function acquireExec(): Promise<void> {
+  if (activeExec < MAX_CONCURRENT) { activeExec++; return; }
+  await new Promise<void>((r) => execWaiters.push(r));
+}
+function releaseExec(): void {
+  const next = execWaiters.shift();
+  if (next) next();
+  else activeExec--;
+}
+export function runningCount(): number { return running.size; }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export function isRunning(id: number): boolean { return running.has(id); }
@@ -72,10 +86,34 @@ export async function executeTask(
 ): Promise<ExecResult | null> {
   const task = getTask(taskId);
   if (!task) return null;
+  // 防重入在这里统一占坑：旧实现只有调度 tick 把 id 放进 running，
+  // 手动「立即执行」不入 set，接口层的 isRunning 检查永远为假，
+  // 连点或与定时触发撞车会并发执行同一任务。检查与占坑之间无 await，单线程下原子。
+  if (running.has(taskId)) return null;
+  running.add(taskId);
+  try {
+    return await executeTaskInner(task, opts);
+  } finally {
+    running.delete(taskId);
+  }
+}
+
+async function executeTaskInner(
+  task: Task,
+  opts: { now?: number },
+): Promise<ExecResult> {
+  const taskId = task.id;
   const snapshot: Task = { ...task };
-  const res = await runWithRetries(snapshot);
+  await acquireExec();
+  let res: ExecResult;
+  try {
+    res = await runWithRetries(snapshot);
+  } finally {
+    releaseExec();
+  }
   const now = Date.now();
 
+  let droppedShots: string[] = [];
   await mutate((d) => {
     const t = d.tasks.find((x) => x.id === taskId);
     if (!t) return;
@@ -90,7 +128,7 @@ export async function executeTask(
     t.last_challenge = res.challenge ? 1 : 0;
     t.success_count += res.ok ? 1 : 0;
     t.fail_count += res.ok ? 0 : 1;
-    insertHistory(d, {
+    droppedShots = insertHistory(d, {
       task_id: taskId, task_name: t.name, run_at: now,
       ok: res.ok ? 1 : 0, status_code: res.status_code,
       duration_ms: res.duration_ms, error: res.error, snippet: res.snippet,
@@ -99,21 +137,28 @@ export async function executeTask(
       degraded: res.degraded ? 1 : 0, note: res.note,
     });
   });
+  if (droppedShots.length) await removeScreenshots(droppedShots);
+  // 执行期间任务被删：history 已丢弃，本次写出的截图/profile 一并清掉不留孤儿
+  if (!getTask(taskId)) {
+    await removeTaskArtifacts(taskId, res.screenshot ? [res.screenshot] : []);
+  }
   return res;
 }
 
 export async function tick(): Promise<void> {
   const now = Date.now();
-  // 快速路径：绝大多数 tick 没有到期任务，不触发落盘
+  // 快速路径：绝大多数 tick 没有到期任务，不触发落盘。
+  // 正在执行的任务不算到期派发：不推进它的 next_run_at，执行完后下一轮
+  // tick 再补跑，避免长执行把定时触发静默吞掉。
   const hasDue = read().tasks.some(
-    (t) => t.enabled === 1 && t.next_run_at !== null && t.next_run_at <= now,
+    (t) => t.enabled === 1 && t.next_run_at !== null && t.next_run_at <= now && !running.has(t.id),
   );
   if (!hasDue) return;
 
   const due = await mutate((d) => {
     const out: Task[] = [];
     for (const t of d.tasks) {
-      if (t.enabled === 1 && t.next_run_at !== null && t.next_run_at <= now) {
+      if (t.enabled === 1 && t.next_run_at !== null && t.next_run_at <= now && !running.has(t.id)) {
         t.next_run_at = computeNextRun(t, now, TZ); // 先占坑
         out.push({ ...t });
       }
@@ -121,12 +166,11 @@ export async function tick(): Promise<void> {
     return out;
   });
 
-  for (const t of due) running.add(t.id);
-  // Node 事件循环内并发派发；浏览器任务由 browser.ts 的信号量限制到 MAX
+  // Node 事件循环内并发派发；浏览器任务由 browser.ts 的信号量限制到 MAX。
+  // running 占坑由 executeTask 内部统一处理。
   await Promise.allSettled(due.map(async (t) => {
     try { await executeTask(t.id, { now }); }
     catch (e) { console.error("[scheduler] task " + t.id + " failed: " + String(e)); }
-    finally { running.delete(t.id); }
   }));
 }
 

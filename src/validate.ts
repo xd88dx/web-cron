@@ -28,6 +28,7 @@ export function validateTask(data: any): TaskFields {
   const d = data && typeof data === "object" ? data : {};
   const name = String(d.name || "").trim();
   if (!name) throw new Error("名称不能为空");
+  if (name.length > 200) throw new Error("名称过长（最多 200 字）");
 
   const mode: Mode = d.mode === "browser" ? "browser" : d.mode === "ssh" ? "ssh" : "http";
   // SSH 任务没有 http URL，url 由 ssh 参数推导（也作为 Gist 同步的合并键）
@@ -46,7 +47,17 @@ export function validateTask(data: any): TaskFields {
     }
     url = `ssh://${ssh_user}@${ssh_host}:${ssh_port}`;
   } else {
-    if (!/^https?:\/\//i.test(url)) throw new Error("URL 必须以 http:// 或 https:// 开头");
+    if (url.length > 2048 || !/^https?:\/\//i.test(url)) {
+      throw new Error("URL 必须以 http:// 或 https:// 开头");
+    }
+    try {
+      if (!new URL(url).hostname) throw new Error("bad host");
+    } catch { throw new Error("URL 缺少有效主机名"); }
+  }
+  if (String(d.headers || "").length > 8192) throw new Error("请求头过长（最多 8192 字）");
+  if (String(d.body || "").length > 65536) throw new Error("请求体过长（最多 65536 字）");
+  if (ssh_host.length > 255 || ssh_user.length > 128 || ssh_command.length > 4096) {
+    throw new Error("SSH 参数过长");
   }
 
   const schedule_type = d.schedule_type === "cron" ? "cron" : "interval";
@@ -56,7 +67,7 @@ export function validateTask(data: any): TaskFields {
     cron_expr = String(d.cron_expr || "").trim();
     validateCron(cron_expr);
   } else {
-    interval_minutes = int(d.interval_minutes, 0, 1, 1000000);
+    interval_minutes = int(d.interval_minutes, 0, 1, 525600);
     if (interval_minutes < 1) throw new Error("间隔至少 1 分钟");
   }
 

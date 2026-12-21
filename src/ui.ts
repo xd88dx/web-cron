@@ -193,12 +193,14 @@ tr:hover td{background:var(--hover)}
 @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
 .modal{border-radius:18px;padding:24px 26px;box-shadow:0 24px 60px -12px rgba(15,23,42,.35)}
 .modal h3{font-size:17px;letter-spacing:-.01em}
-/* 弹窗滚动条：细条+内缩，避开圆角不贴边 */
-.modal{scrollbar-width:thin;scrollbar-color:rgba(100,116,139,.45) transparent}
-.modal::-webkit-scrollbar{width:10px}
-.modal::-webkit-scrollbar-track{background:transparent;margin:14px 0}
-.modal::-webkit-scrollbar-thumb{background:rgba(100,116,139,.45);border:3px solid transparent;background-clip:padding-box;border-radius:8px}
-.modal::-webkit-scrollbar-thumb:hover{background:rgba(100,116,139,.7);border:3px solid transparent;background-clip:padding-box}
+/* 弹窗：外层圆角裁剪不滚动，内层滚动；滑块细条内缩 */
+.modal{overflow:hidden;padding:0}
+.modal-body{max-height:90vh;overflow:auto;padding:24px 26px;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:rgba(100,116,139,.4) transparent}
+.modal-body::-webkit-scrollbar{width:10px}
+.modal-body::-webkit-scrollbar-track{background:transparent}
+.modal-body::-webkit-scrollbar-thumb{background:rgba(100,116,139,.4);border:3px solid transparent;background-clip:padding-box;border-radius:8px}
+.modal-body::-webkit-scrollbar-thumb:hover{background:rgba(100,116,139,.65);border:3px solid transparent;background-clip:padding-box}
+@media (max-width:720px){.modal-body{padding:18px 14px}}
 
 .snippet{background:var(--hover);border-radius:10px}
 #toast{background:rgba(17,24,39,.92);backdrop-filter:blur(8px);border-radius:999px;padding:11px 22px;
@@ -433,6 +435,13 @@ tr:hover td{background:var(--hover)}
 <input type="file" id="importFile" accept=".json" class="hidden">
 
 <script>
+// 弹窗结构：外层只负责圆角裁剪，内层 .modal-body 滚动——
+// 滚动条活在内层，物理上碰不到圆角（主流做法，替代给滑块打补丁）
+document.querySelectorAll('.modal').forEach(function(m){
+  var body=document.createElement('div'); body.className='modal-body';
+  while(m.firstChild) body.appendChild(m.firstChild);
+  m.appendChild(body);
+});
 let TASKS = [], TZ = 'Asia/Shanghai', editingId = null, LASTDATA = null;
 function distinctGroups(tasks){
   var gs=[];

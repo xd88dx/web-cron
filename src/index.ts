@@ -25,6 +25,20 @@ const PASSWORD = process.env.PANEL_PASSWORD || "";
 
 const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 
+// 兜底：HTTP/2 客户端（浏览器 -> Cloudflare -> cloudflared）的无 body POST 没有
+// Content-Length，cloudflared 转发成 HTTP/1.1 时会补 Transfer-Encoding: chunked；
+// Fastify 视为「有 body」，而请求无 Content-Type 时以 '' 查 parser 抛
+// 415 FST_ERR_CTP_INVALID_MEDIA_TYPE，面板「立即执行/启停/删除」在 Tunnel 后全挂。
+// 在 onRequest 阶段（先于 body 解析决策）对「无 Content-Type 且 Content-Length
+// 为 0 / 缺失」的请求剥掉 chunked 声明，让 Fastify 按无 body 正常进入 handler。
+app.addHook("onRequest", (req, _reply, done) => {
+  if (req.headers["content-type"] === undefined) {
+    const cl = req.headers["content-length"];
+    if (cl === undefined || cl === "0") delete req.headers["transfer-encoding"];
+  }
+  done();
+});
+
 // 备份结构：/api/export 下载用（Gist 上传走 gistsync.pushCore，同一结构）
 function exportPayload() {
   return { app: "web-cron-node", version: 1, exported_at: Date.now(), tasks: read().tasks };

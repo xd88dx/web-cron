@@ -193,13 +193,10 @@ tr:hover td{background:var(--hover)}
 @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
 .modal{border-radius:18px;padding:24px 26px;box-shadow:0 24px 60px -12px rgba(15,23,42,.35)}
 .modal h3{font-size:17px;letter-spacing:-.01em}
-/* 弹窗：外层圆角裁剪不滚动，内层滚动；滑块细条内缩 */
+/* 弹窗：外层圆角裁剪不滚动，内层滚动，滑块隐藏（滚轮/触摸/键盘照常滚） */
 .modal{overflow:hidden;padding:0}
-.modal-body{max-height:90vh;overflow:auto;padding:24px 26px;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:rgba(100,116,139,.4) transparent}
-.modal-body::-webkit-scrollbar{width:10px}
-.modal-body::-webkit-scrollbar-track{background:transparent}
-.modal-body::-webkit-scrollbar-thumb{background:rgba(100,116,139,.4);border:3px solid transparent;background-clip:padding-box;border-radius:8px}
-.modal-body::-webkit-scrollbar-thumb:hover{background:rgba(100,116,139,.65);border:3px solid transparent;background-clip:padding-box}
+.modal-body{max-height:90vh;overflow:auto;padding:24px 26px;overscroll-behavior:contain;scrollbar-width:none}
+.modal-body::-webkit-scrollbar{display:none}
 @media (max-width:720px){.modal-body{padding:18px 14px}}
 
 .snippet{background:var(--hover);border-radius:10px}

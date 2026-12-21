@@ -70,6 +70,7 @@ button.spin svg{animation:spin .8s linear infinite}
 .table-wrap table{min-width:840px}
 #logBody{overflow-x:auto}
 #logBody table{min-width:640px}
+#logBody td:nth-child(1),#logBody td:nth-child(2),#logBody td:nth-child(4){white-space:nowrap}
 @media (max-width:720px){
   .brand{white-space:nowrap;flex:none}
   .brand small{display:none}
@@ -127,6 +128,13 @@ tr:hover td{background:var(--hover)}
 .overlay.show .modal{animation:modalIn .22s cubic-bezier(.21,1.02,.55,1.1)}
 @keyframes modalIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
 .modal{background:var(--card);width:100%;max-width:560px;max-height:90vh;overflow:auto;border-radius:18px;padding:24px 26px;box-shadow:0 24px 60px -12px rgba(15,23,42,.35)}
+/* 弹窗滚动条：细条+内缩，避开圆角不贴边 */
+.modal{scrollbar-width:thin;scrollbar-color:rgba(100,116,139,.45) transparent}
+.modal::-webkit-scrollbar{width:10px}
+.modal::-webkit-scrollbar-track{background:transparent;margin:14px 0}
+.modal::-webkit-scrollbar-thumb{background:rgba(100,116,139,.45);border:3px solid transparent;background-clip:padding-box;border-radius:8px}
+.modal::-webkit-scrollbar-thumb:hover{background:rgba(100,116,139,.7);border:3px solid transparent;background-clip:padding-box}
+
 .modal h3{margin-bottom:16px;font-size:17px;letter-spacing:-.01em}
 .snippet{border:1px solid var(--line);padding:8px;font-size:12px;color:var(--muted);white-space:pre-wrap;word-break:break-all;margin-top:4px;max-height:120px;overflow:auto;background:var(--hover);border-radius:10px}
 #toast{position:fixed;bottom:24px;left:50%;color:#fff;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:99;background:rgba(17,24,39,.92);backdrop-filter:blur(8px);border-radius:999px;padding:11px 22px;box-shadow:0 12px 32px rgba(15,23,42,.35);transform:translate(-50%,8px)}

@@ -6,7 +6,7 @@
 //   Gist≠基线、本地==基线 → 对方推过、本地是旧的 → 拉取（绝不推）
 //   两边都≠基线         → 冲突 → 跳过并告警（等人工处理）
 // 指纹只算任务配置字段，排除 id / 执行统计 / 时间戳等易变字段，任务跑一次不会被误判为修改。
-import { createHash } from "node:crypto";
+import { createHash, createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { computeNextRun } from "./cron.js";
 import { read, mutate, makeTask, taskDefaults, normalizeSshKey, sweepOrphanArtifacts } from "./store.js";
 import { validateTask, type TaskFields } from "./validate.js";
@@ -124,6 +124,52 @@ function gistConfig() {
   return read().gist;
 }
 
+// ------------------------------------------------------------------ 可选加密
+// GIST_ENCRYPTION_KEY 设置时推送内容 AES-256-GCM 加密（口令 SHA-256 派生
+// 密钥、随机 IV），Gist 上只存密文——私密 Gist 明文含 SSH 私钥与任务密码，
+// Token 泄露即全丢。格式 {enc:"aes-256-gcm", iv, data}（base64，data 含
+// GCM tag 尾部 16 字节）。未设置保持明文兼容旧部署；拉取识别加密格式后
+// 解密，未设/设错密钥明确报错且不覆盖本地。指纹始终基于明文，不受影响。
+// 注意：多机同步时各机必须设同一口令；一台加密一台明文会互相覆盖格式。
+function encryptionKey(): Buffer | null {
+  const pass = process.env.GIST_ENCRYPTION_KEY || "";
+  return pass ? createHash("sha256").update(pass, "utf8").digest() : null;
+}
+
+export function encryptGistContent(plain: string): string {
+  const key = encryptionKey();
+  if (!key) return plain;
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const data = Buffer.concat([cipher.update(plain, "utf8"), cipher.final(), cipher.getAuthTag()]);
+  return JSON.stringify({
+    enc: "aes-256-gcm", iv: iv.toString("base64"), data: data.toString("base64"),
+  });
+}
+
+// 返回明文；非加密格式原样返回。加密但无密钥/解密失败抛错（调用方中止，
+// 绝不把密文当空配置处理）。
+export function decryptGistContent(content: string): string {
+  let d: any;
+  try { d = JSON.parse(content); } catch { return content; }
+  if (!d || d.enc !== "aes-256-gcm") return content;
+  const key = encryptionKey();
+  if (!key) {
+    throw new Error("Gist 内容已加密，但本机未设置 GIST_ENCRYPTION_KEY，已中止同步");
+  }
+  try {
+    const iv = Buffer.from(String(d.iv || ""), "base64");
+    const raw = Buffer.from(String(d.data || ""), "base64");
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(raw.subarray(raw.length - 16));
+    return Buffer.concat([
+      decipher.update(raw.subarray(0, raw.length - 16)), decipher.final(),
+    ]).toString("utf8");
+  } catch {
+    throw new Error("Gist 内容解密失败：GIST_ENCRYPTION_KEY 不正确或内容损坏，已中止同步");
+  }
+}
+
 // ------------------------------------------------------------------ GitHub API
 
 function gistHeaders(token: string): Record<string, string> {
@@ -222,9 +268,9 @@ async function pushCoreInner(now: number, reason: string): Promise<SyncOutcome> 
   const tasks = read().tasks;
   const sshKeys = read().sshKeys;
   const hash = configHash(tasks, sshKeys);
-  const content = JSON.stringify({
+  const content = encryptGistContent(JSON.stringify({
     app: "web-cron-node", version: 1, exported_at: now, tasks, sshKeys,
-  }, null, 2);
+  }, null, 2));
   let r: Response;
   try {
     r = g.gist_id
@@ -302,8 +348,9 @@ async function pullCoreInner(now: number, reason: string): Promise<SyncOutcome> 
   }
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json() as any;
-  const content = await gistFileContent(j, g.token);
-  if (content === null) throw new Error(`Gist 中没有找到 ${GIST_FILE}`);
+  const rawContent = await gistFileContent(j, g.token);
+  if (rawContent === null) throw new Error(`Gist 中没有找到 ${GIST_FILE}`);
+  const content = decryptGistContent(rawContent); // 加密且无/错密钥时抛错中止
   let d: any;
   try { d = JSON.parse(content); } catch { throw new Error("Gist 备份内容不是合法 JSON"); }
   if (!Array.isArray(d?.tasks)) throw new Error("Gist 备份中没有任务数据");
@@ -419,8 +466,13 @@ async function autoSyncOnce(): Promise<string | null> {
     }
     let remoteHash = ""; // 文件缺失
     if (content !== null) {
+      let plain: string;
+      try { plain = decryptGistContent(content); } catch (e: any) {
+        await recordResult("自动同步失败：" + String(e?.message || e));
+        return null;
+      }
       let d: any;
-      try { d = JSON.parse(content); } catch {
+      try { d = JSON.parse(plain); } catch {
         await recordResult("自动同步失败：Gist 内容不是合法 JSON，已跳过");
         return null;
       }

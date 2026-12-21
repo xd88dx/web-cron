@@ -395,6 +395,11 @@ tr:hover td{background:var(--hover)}
     <h3>🔑 SSH 密钥管理</h3>
     <div class="muted" style="margin-bottom:12px">私钥随 Gist 同步（明文，需 Token 才能读取；导出备份不含），任务按名称引用。</div>
     <div id="keysList" style="margin-bottom:14px"></div>
+    <div class="fieldset" style="margin-bottom:14px">
+      <legend>已记录主机指纹（TOFU）</legend>
+      <div class="muted" style="margin-bottom:8px">首次连接自动记录，指纹变更将拒绝连接。服务器合法更换后在此重置，下次连接重新记录。</div>
+      <div id="hostkeysList"></div>
+    </div>
     <div class="fieldset">
       <legend>添加密钥</legend>
       <div class="frow"><label>名称 *</label><input id="kName" placeholder="例：my-server"></div>
@@ -980,7 +985,23 @@ async function runNow(id,btn){
   setBusy(btn,true);
   toast('正在执行…');
   try{
-    var r=await api('/api/tasks/'+id+'/run',{method:'POST',timeoutMs:0});
+    // 异步执行：立即拿到 job_id 后每秒轮询状态，最长等 15 分钟；
+    // 不再挂一条最长约 12 分钟的长连接（代理超时会误报失败）。
+    var r=await api('/api/tasks/'+id+'/run',{method:'POST'});
+    var job=null;
+    if(r.job_id){
+      var deadline=Date.now()+15*60000;
+      while(Date.now()<deadline){
+        await new Promise(function(res){ setTimeout(res,1000); });
+        job=await api('/api/jobs/'+r.job_id);
+        if(job.status==='done'||job.status==='error') break;
+      }
+      if(!job||(job.status!=='done'&&job.status!=='error')){
+        toast('执行仍在进行，稍后刷新查看日志'); await load(); return;
+      }
+      if(job.status==='error') throw new Error(job.error||'执行失败');
+      r={result:job.result};
+    }
     if(r.result.ok) toast('✓ 成功 · '+r.result.mode+' · '+(r.result.mode==='ssh'?'exit ':'HTTP ')+r.result.status_code+' · '+r.result.duration_ms+'ms');
     else toast('✗ 失败 · '+(r.result.error||(r.result.mode==='ssh'?('exit '+r.result.status_code):('HTTP '+r.result.status_code))));
     await load();
@@ -1105,12 +1126,33 @@ async function loadKeys(){
     var d=await api('/api/sshkeys');
     var keys=d.keys||[];
     var el=$('keysList');
-    if(!keys.length){ el.innerHTML='<div class="muted">还没有密钥，在下方添加。</div>'; return; }
-    el.innerHTML=keys.map(function(k){
+    if(!keys.length){ el.innerHTML='<div class="muted">还没有密钥，在下方添加。</div>'; }
+    else el.innerHTML=keys.map(function(k){
       return '<div style="display:flex;justify-content:space-between;align-items:center;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:6px">'+
         '<div><b>'+esc(k.name)+'</b><span class="muted">'+(k.has_passphrase?' · 有口令':'')+'</span></div>'+
         '<button class="icon danger" title="删除" onclick="delKey('+k.id+')">'+svgIcon('del')+'</button></div>';
     }).join('');
+  }catch(e){ $('keysErr').textContent=e.message; }
+  loadHostkeys();
+}
+async function loadHostkeys(){
+  try{
+    var d=await api('/api/ssh-hostkeys');
+    var list=d.hostkeys||[];
+    var el=$('hostkeysList');
+    if(!list.length){ el.innerHTML='<div class="muted">暂无记录，SSH 任务首次连接后自动记录。</div>'; return; }
+    el.innerHTML=list.map(function(k){
+      return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:6px">'+
+        '<div style="min-width:0"><b>'+esc(k.hostport)+'</b><div class="muted" style="word-break:break-all">SHA256:'+esc(k.fingerprint)+'</div></div>'+
+        '<button class="mini" onclick="resetHostkey(\''+esc(k.hostport)+'\')">重置</button></div>';
+    }).join('');
+  }catch(e){ $('keysErr').textContent=e.message; }
+}
+async function resetHostkey(hostport){
+  if(!confirm('确定重置 '+hostport+' 的主机指纹吗？下次连接将重新记录新指纹。')) return;
+  try{
+    await api('/api/ssh-hostkeys/'+encodeURIComponent(hostport),{method:'DELETE'});
+    toast('指纹已重置'); loadHostkeys();
   }catch(e){ $('keysErr').textContent=e.message; }
 }
 async function addKey(){

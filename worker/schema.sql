@@ -51,6 +51,25 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+-- 异步手动执行 job（POST /api/tasks/:id/run 返回 job_id，面板轮询结果；1 天后清理）
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  task_id INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  result_json TEXT,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- 登录 / X-Auth 失败限流（跨 isolate 共享计数）
+CREATE TABLE IF NOT EXISTS login_fails (
+  ip TEXT PRIMARY KEY,
+  n INTEGER NOT NULL,
+  until INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id DESC);
 -- 覆盖索引：24h 统计 COUNT+SUM(ok) 不回表

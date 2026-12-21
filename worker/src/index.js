@@ -11,7 +11,7 @@ const HISTORY_KEEP = 200;
 // 旧库平滑迁移：settings.schema_version 与代码版本一致时只做一条 SELECT 即返回
 // （Cron 每分钟唤醒多为新 isolate，旧实现每冷启动打 10 条 DDL 且未授权请求也能触发）。
 // 版本不符（全新库 / 旧库）才跑建表 + 补列，完成后写入版本号。
-const SCHEMA_VERSION = "2";
+const SCHEMA_VERSION = "3";
 let schemaReady = null;
 function ensureSchema(env) {
   if (!schemaReady) {
@@ -47,6 +47,14 @@ function ensureSchema(env) {
           task_name TEXT, run_at INTEGER, ok INTEGER, status_code INTEGER,
           duration_ms INTEGER, error TEXT, snippet TEXT)`),
         env.DB.prepare("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
+        // 异步手动执行 job：POST run 返回 job_id 后台执行，面板轮询此表取结果
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS jobs (
+          id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, status TEXT NOT NULL,
+          result_json TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+        env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)"),
+        // 登录/x-auth 失败限流（跨 isolate 共享，替代旧 isolate 内 Map）
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_fails (
+          ip TEXT PRIMARY KEY, n INTEGER NOT NULL, until INTEGER NOT NULL)`),
         env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(enabled, next_run_at)"),
         env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id DESC)"),
         // 24h 统计 COUNT+SUM(ok) 走覆盖索引 (run_at, ok)，不再逐行回表
@@ -93,7 +101,6 @@ function json(data, status = 200, extraHeaders) {
   });
 }
 const fail = (msg, status = 400) => json({ error: msg }, status);
-const loginFails = new Map(); // isolate 内尽力而为的登录限流
 
 // 恒定时间字符串比较（长度不同也走完全程，避免时序侧信道）
 function timingSafeEqualStr(a, b) {
@@ -146,9 +153,51 @@ function passwordMissing(env) {
     : null;
 }
 
+// 登录与 X-Auth 失败统一限流，计数存 D1 跨 isolate 共享（旧实现 isolate 内 Map，
+// 多 isolate 分散计数形同虚设）。每请求至多一次 D1 写；过期行在 job 清理时顺带删。
+const AUTH_FAIL_LIMIT = 10;
+const AUTH_FAIL_WINDOW_MS = 300000;
+
+function clientIp(req) {
+  return req.headers.get("cf-connecting-ip") || "unknown";
+}
+
+async function authFailRec(env, ip) {
+  const r = await env.DB.prepare("SELECT n, until FROM login_fails WHERE ip=?").bind(ip).first();
+  if (!r || Number(r.until) <= Date.now()) return null;
+  return { n: Number(r.n) || 0, until: Number(r.until) };
+}
+
+async function recordAuthFail(env, ip) {
+  const now = Date.now();
+  // 单语句 upsert：窗口已过期则重置计数与窗口，否则累加
+  await env.DB.prepare(
+    "INSERT INTO login_fails(ip,n,until) VALUES(?,1,?) " +
+    "ON CONFLICT(ip) DO UPDATE SET " +
+    "n=CASE WHEN until<=? THEN 1 ELSE n+1 END, " +
+    "until=CASE WHEN until<=? THEN ? ELSE until END"
+  ).bind(ip, now + AUTH_FAIL_WINDOW_MS, now, now, now + AUTH_FAIL_WINDOW_MS).run();
+}
+
+async function clearAuthFails(env, ip) {
+  await env.DB.prepare("DELETE FROM login_fails WHERE ip=?").bind(ip).run();
+}
+
 async function authError(req, env) {
   const xauth = req.headers.get("X-Auth");
-  if (xauth !== null && timingSafeEqualStr(xauth, env.PANEL_PASSWORD)) return null;
+  if (xauth !== null) {
+    const ip = clientIp(req);
+    const rec = await authFailRec(env, ip);
+    if (rec && rec.n >= AUTH_FAIL_LIMIT) {
+      return fail("认证失败次数过多，请 5 分钟后再试", 429);
+    }
+    if (timingSafeEqualStr(xauth, env.PANEL_PASSWORD)) {
+      if (rec) await clearAuthFails(env, ip);
+      return null;
+    }
+    await recordAuthFail(env, ip);
+    return json({ error: "unauthorized" }, 401);
+  }
   if (await validSession(req, env)) return null;
   return json({ error: "unauthorized" }, 401);
 }
@@ -159,7 +208,35 @@ function tz(env) {
 
 // ------------------------------------------------------------------ 校验 / 请求头
 
-function validate(data) {
+// SSRF 目标拦截：默认拦云 metadata / link-local；BLOCK_PRIVATE_TARGETS=1 时
+// 额外拦私网/loopback 字面地址。Worker 无法做 DNS 解析校验，域名解析到私网
+// （DNS rebinding）不在拦截范围——fetch 跟随重定向到内网同样拦不住，
+// 这是平台边界，公网部署务必设 PANEL_PASSWORD 并只给可信用户。
+function targetBlockReason(url, env) {
+  if (env && String(env.ALLOW_PRIVATE_TARGETS || "") === "1") return null;
+  let host;
+  try { host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, ""); }
+  catch (_) { return null; }
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  const oct = v4 ? v4.slice(1).map(Number) : null;
+  const isMetadata =
+    host === "metadata.google.internal" || host === "metadata" ||
+    host === "fd00:ec2::254" ||
+    (oct && ((oct[0] === 169 && oct[1] === 254) || // link-local 含 169.254.169.254
+             (oct[0] === 100 && oct[1] === 100 && oct[2] === 100 && oct[3] === 200))) ||
+    /^fe[89ab][0-9a-f]:/.test(host); // fe80::/10 link-local
+  if (isMetadata) return "目标地址被拦截（云 metadata / link-local）";
+  if (!env || String(env.BLOCK_PRIVATE_TARGETS || "") !== "1") return null;
+  const isPrivate =
+    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+    host === "::1" || host === "::" || /^f[cd][0-9a-f]{2}:/.test(host) || // fc00::/7
+    (oct && (oct[0] === 127 || oct[0] === 10 || oct[0] === 0 ||
+             (oct[0] === 172 && oct[1] >= 16 && oct[1] <= 31) ||
+             (oct[0] === 192 && oct[1] === 168)));
+  return isPrivate ? "目标地址被拦截（私网/loopback，BLOCK_PRIVATE_TARGETS=1）" : null;
+}
+
+function validate(data, env) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error("请求内容无效");
   }
@@ -179,6 +256,8 @@ function validate(data) {
   try {
     if (!new URL(url).hostname) throw new Error("bad host");
   } catch (_) { throw new Error("URL 缺少有效主机名"); }
+  const blocked = targetBlockReason(url, env);
+  if (blocked) throw new Error(blocked);
   const headers = str(data.headers, "headers");
   const bodyText = str(data.body, "body");
   const group = str(data.group, "group").trim().slice(0, 50);
@@ -349,6 +428,54 @@ async function gistFileContent(j, token) {
   return content;
 }
 
+// Gist 可选加密：设 GIST_ENCRYPTION_KEY（secret）后推送内容 AES-256-GCM 加密，
+// 格式与 Node 版一致：JSON {enc:"aes-256-gcm",iv,data}（base64），
+// 密钥 = 口令 SHA-256，iv 12 字节随机，data 含 GCM tag。拉取自动识别解密；
+// 未设密钥却拉到密文、或密钥错误时明确报错，绝不按空/损坏处理覆盖本地。
+function b64Encode(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
+  return btoa(bin);
+}
+function b64Decode(text) {
+  const bin = atob(String(text || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function gistCryptoKey(env) {
+  const pass = String(env.GIST_ENCRYPTION_KEY || "");
+  if (!pass) return null;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(pass));
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+async function gistEncrypt(env, plaintext) {
+  const key = await gistCryptoKey(env);
+  if (!key) return plaintext;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
+  return JSON.stringify({
+    enc: "aes-256-gcm", iv: b64Encode(iv), data: b64Encode(new Uint8Array(data)),
+  });
+}
+async function gistDecryptMaybe(env, content) {
+  let d;
+  try { d = JSON.parse(content); } catch (_) { return content; }
+  if (!d || d.enc !== "aes-256-gcm") return content;
+  const key = await gistCryptoKey(env);
+  if (!key) throw new Error("Gist 备份已加密，请先设置 GIST_ENCRYPTION_KEY 再拉取");
+  try {
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: b64Decode(d.iv) }, key, b64Decode(d.data));
+    return new TextDecoder().decode(plain);
+  } catch (_) {
+    throw new Error("Gist 解密失败：GIST_ENCRYPTION_KEY 错误或备份内容损坏");
+  }
+}
+
 function gistHeaders(token) {
   return {
     "authorization": "Bearer " + token,
@@ -387,11 +514,11 @@ async function configHash(rows) {
 
 // Gist 上的原始 JSON 先过与本地一致的规范化（validate + enabled/sort_order），再算指纹，
 // 避免「原始 JSON vs 库内规范化行」的差异让两边指纹永远对不上、造成反复空拉。
-function hashLikeLocal(tasks) {
+function hashLikeLocal(tasks, env) {
   const normalized = [];
   for (const raw of tasks) {
     let f;
-    try { f = validate(raw); } catch (_) { continue; }
+    try { f = validate(raw, env); } catch (_) { continue; }
     const o = {};
     for (const k of CONFIG_FIELDS) o[k] = f[k] != null ? f[k] : null;
     o.enabled = raw && raw.enabled === 0 ? 0 : 1;
@@ -409,9 +536,9 @@ async function gistPushCore(env, now, reason) {
   const xr = await env.DB.prepare("SELECT * FROM tasks ORDER BY id").all();
   const tasks = xr.results || [];
   const hash = await configHash(tasks);
-  const content = JSON.stringify({
+  const content = await gistEncrypt(env, JSON.stringify({
     app: "web-cron-worker", version: 1, exported_at: now, tasks,
-  }, null, 2);
+  }, null, 2));
   let r;
   try {
     r = g.gist_id
@@ -454,8 +581,9 @@ async function gistPullCore(env, now, reason) {
   }
   if (!r.ok) throw new Error(await gistError(r));
   const j = await r.json().catch(() => ({}));
-  const content = await gistFileContent(j, g.token);
-  if (!content) throw new Error("Gist 中没有找到 " + GIST_FILE);
+  const rawContent = await gistFileContent(j, g.token);
+  if (!rawContent) throw new Error("Gist 中没有找到 " + GIST_FILE);
+  const content = await gistDecryptMaybe(env, rawContent);
   let d;
   try { d = JSON.parse(content); } catch (_) { throw new Error("Gist 备份内容不是合法 JSON"); }
   const tasks = Array.isArray(d.tasks) ? d.tasks : [];
@@ -468,7 +596,7 @@ async function gistPullCore(env, now, reason) {
   const stmts = [];
   for (const t of tasks) {
     let f;
-    try { f = validate(t); } catch (_) { skipped++; continue; }
+    try { f = validate(t, env); } catch (_) { skipped++; continue; }
     const dupKey = f.name + "\n" + f.url;
     if (seen.has(dupKey)) { skipped++; continue; }
     seen.add(dupKey);
@@ -510,7 +638,7 @@ async function gistPullCore(env, now, reason) {
   for (let i = 0; i < stmts.length; i += 100) {
     await env.DB.batch(stmts.slice(i, i + 100));
   }
-  await saveGistConfig(env, { ...g, baseline_hash: await hashLikeLocal(tasks), synced_at: now, last_result: reason }, g);
+  await saveGistConfig(env, { ...g, baseline_hash: await hashLikeLocal(tasks, env), synced_at: now, last_result: reason }, g);
   return { action: "pulled", imported, skipped, gist_id: g.gist_id };
 }
 
@@ -554,8 +682,15 @@ async function autoSync(env, trigger) {
     }
     const j = await resp.json().catch(() => ({}));
     let remoteTasks = null;
-    const content = await gistFileContent(j, g.token);
-    if (content) {
+    const rawContent = await gistFileContent(j, g.token);
+    if (rawContent) {
+      let content;
+      try {
+        content = await gistDecryptMaybe(env, rawContent);
+      } catch (e) {
+        await saveGistConfig(env, { ...g, synced_at: now, last_result: "自动同步失败：" + String((e && e.message) || e) + "，已跳过"  }, g);
+        return;
+      }
       try {
         const d = JSON.parse(content);
         if (Array.isArray(d.tasks)) remoteTasks = d.tasks;
@@ -565,7 +700,7 @@ async function autoSync(env, trigger) {
         return;
       }
     }
-    const remoteHash = remoteTasks && remoteTasks.length ? await hashLikeLocal(remoteTasks) : "";
+    const remoteHash = remoteTasks && remoteTasks.length ? await hashLikeLocal(remoteTasks, env) : "";
     const lr = await env.DB.prepare("SELECT * FROM tasks").all();
     const localHash = await configHash(lr.results || []);
     const base = g.baseline_hash;
@@ -618,7 +753,11 @@ async function autoSync(env, trigger) {
 
 // ---------------------------------------------------------------------- HTTP 执行
 
-async function doHttp(task) {
+async function doHttp(task, env) {
+  const blocked = targetBlockReason(task.url, env);
+  if (blocked) {
+    return { ok: false, status_code: null, duration_ms: 0, error: blocked, snippet: "" };
+  }
   const method = (task.method || "GET").toUpperCase();
   const headers = browserHeaders(method);
   Object.assign(headers, parseHeaders(task.headers)); // 自定义头覆盖默认
@@ -680,7 +819,7 @@ async function executeTask(env, task, now, reschedule, leaseUntil) {
   const attempts = Math.max(0, Number(task.retries) || 0) + 1;
   let res;
   for (let i = 0; i < attempts; i++) {
-    res = await doHttp(task);
+    res = await doHttp(task, env);
     if (res.ok) break;
     // 4xx 是永久错误（408 超时 / 429 限流除外），重试只会重复提交非幂等请求
     if (res.status_code >= 400 && res.status_code < 500 &&
@@ -803,25 +942,20 @@ async function handleApi(req, env, url, ctx) {
     try { ctx.waitUntil(autoSync(env, "mutation").catch(() => {})); } catch (_) {}
   };
 
-  // 登录/登出不碰 D1：未授权请求不触发建表 DDL
+  // 登录限流计数在 D1（跨 isolate），登录前需先确保表存在
   if (p === "/api/login" && method === "POST") {
-    const ip = req.headers.get("cf-connecting-ip") || "unknown";
-    const nowMs = Date.now();
-    // 逐条清理过期记录；超上限删最旧，不再整表 clear（旧实现可被刷重置限流）
-    for (const [k, v] of loginFails) if (v.until <= nowMs) loginFails.delete(k);
-    while (loginFails.size > 1000) loginFails.delete(loginFails.keys().next().value);
-    const rec = loginFails.get(ip);
-    if (rec && rec.n >= 10) {
+    await ensureSchema(env);
+    const ip = clientIp(req);
+    const rec = await authFailRec(env, ip);
+    if (rec && rec.n >= AUTH_FAIL_LIMIT) {
       return fail("登录失败次数过多，请 5 分钟后再试", 429);
     }
     const d = await body();
     if (timingSafeEqualStr(String(d.password || ""), env.PANEL_PASSWORD)) {
-      loginFails.delete(ip);
+      await clearAuthFails(env, ip); // 登录低频，无条件清（含已过期残留行）
       return json({ ok: true }, 200, { "set-cookie": await makeSessionCookie(env) });
     }
-    const cur = rec || { n: 0, until: nowMs + 300000 };
-    cur.n += 1;
-    loginFails.set(ip, cur);
+    await recordAuthFail(env, ip);
     return fail("密码错误", 401);
   }
 
@@ -831,9 +965,22 @@ async function handleApi(req, env, url, ctx) {
     });
   }
 
+  await ensureSchema(env);
   const auth = await authError(req, env);
   if (auth) return auth;
-  await ensureSchema(env);
+
+  const jobMatch = p.match(/^\/api\/jobs\/([\w-]+)$/);
+  if (jobMatch && method === "GET") {
+    const job = await env.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(jobMatch[1]).first();
+    if (!job) return fail("job 不存在或已清理", 404);
+    let result = null;
+    try { result = job.result_json ? JSON.parse(job.result_json) : null; } catch (_) {}
+    return json({
+      job_id: job.id, task_id: job.task_id, status: job.status,
+      result, error: job.error || "",
+      created_at: job.created_at, updated_at: job.updated_at,
+    });
+  }
 
   if (p === "/api/tasks" && method === "GET") {
     const [tr, st24] = await Promise.all([
@@ -865,7 +1012,7 @@ async function handleApi(req, env, url, ctx) {
 
   if (p === "/api/tasks" && method === "POST") {
     let f;
-    try { f = validate(await body()); } catch (e) { return fail(e.message, e.status || 400); }
+    try { f = validate(await body(), env); } catch (e) { return fail(e.message, e.status || 400); }
     const now = Date.now();
     const next = computeNextRun(f, now, tz(env));
     const cnt = await env.DB.prepare("SELECT COUNT(*) c FROM tasks").first();
@@ -941,7 +1088,7 @@ async function handleApi(req, env, url, ctx) {
 
     if (p === "/api/tasks/" + id && method === "PUT") {
       let f;
-      try { f = validate(await body()); } catch (e) { return fail(e.message, e.status || 400); }
+      try { f = validate(await body(), env); } catch (e) { return fail(e.message, e.status || 400); }
       const now = Date.now();
       const next = computeNextRun(f, now, tz(env));
       const r = await env.DB.prepare(
@@ -985,21 +1132,53 @@ async function handleApi(req, env, url, ctx) {
 
     if (action === "run" && method === "POST") {
       // D1 租约防重：手动连点/双端/与定时撞车只跑一份（跨 isolate 有效）
+      const d = await body();
       const now = Date.now();
       const leaseUntil = now + leaseMs(task);
       const claim = await env.DB.prepare(
         "UPDATE tasks SET running_until=? WHERE id=? AND (running_until IS NULL OR running_until<?)"
       ).bind(leaseUntil, id, now).run();
       if (claim?.meta?.changes !== 1) return fail("任务正在执行中，请稍后再试", 409);
-      try {
-        const res = await executeTask(env, task, now, false, leaseUntil);
+      const runOnce = async () => {
+        try {
+          return await executeTask(env, task, now, false, leaseUntil);
+        } catch (e) {
+          await env.DB.prepare(
+            "UPDATE tasks SET running_until=NULL WHERE id=? AND running_until=?"
+          ).bind(id, leaseUntil).run().catch(() => {});
+          throw e;
+        }
+      };
+      // 兼容旧同步行为：{sync:true} 等执行完直接回 result
+      if (d && d.sync === true) {
+        const res = await runOnce();
         return json({ result: res });
-      } catch (e) {
-        await env.DB.prepare(
-          "UPDATE tasks SET running_until=NULL WHERE id=? AND running_until=?"
-        ).bind(id, leaseUntil).run().catch(() => {});
-        throw e;
       }
+      // 默认异步：建 job 后立即 202，ctx.waitUntil 后台执行，面板轮询 /api/jobs/:id。
+      // 旧同步长连接最坏挂 12 分钟，代理超时后结果丢失且无法查询。
+      const jobId = crypto.randomUUID();
+      await env.DB.batch([
+        // 顺带清理 1 天前旧 job 与过期限流记录
+        env.DB.prepare("DELETE FROM jobs WHERE created_at<?").bind(now - 86400000),
+        env.DB.prepare("DELETE FROM login_fails WHERE until<=?").bind(now),
+        env.DB.prepare(
+          "INSERT INTO jobs(id,task_id,status,created_at,updated_at) VALUES(?,?,'running',?,?)"
+        ).bind(jobId, id, now, now),
+      ]);
+      const jobWork = (async () => {
+        try {
+          const res = await runOnce();
+          await env.DB.prepare(
+            "UPDATE jobs SET status='done',result_json=?,updated_at=? WHERE id=?"
+          ).bind(JSON.stringify(res), Date.now(), jobId).run();
+        } catch (e) {
+          await env.DB.prepare(
+            "UPDATE jobs SET status='failed',error=?,updated_at=? WHERE id=?"
+          ).bind(String((e && e.message) || e), Date.now(), jobId).run().catch(() => {});
+        }
+      })();
+      if (ctx) ctx.waitUntil(jobWork); else await jobWork;
+      return json({ ok: true, job_id: jobId, status: "running" }, 202);
     }
 
     if (action === "history" && method === "DELETE") {
@@ -1058,7 +1237,7 @@ async function handleApi(req, env, url, ctx) {
     for (const t of ordered) {
       if (existingCount + imported >= 1000) { skipped++; continue; } // 导入后总数不超上限
       let f;
-      try { f = validate(t); } catch (_) { skipped++; continue; }
+      try { f = validate(t, env); } catch (_) { skipped++; continue; }
       const key = f.name + "\n" + f.url;
       if (seen.has(key)) { skipped++; continue; } // 重复导入不翻倍
       seen.add(key);

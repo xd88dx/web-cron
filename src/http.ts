@@ -2,6 +2,7 @@
 import { browserHeaders, pickUa } from "./headers.js";
 import { parseHeaders } from "./validate.js";
 import { gateSleepError } from "./blitzgate.js";
+import { assertUrlAllowed } from "./netguard.js";
 import type { Task, ExecResult } from "./types.js";
 
 const CHALLENGE_MARKERS = [
@@ -54,12 +55,41 @@ export async function doHttp(task: Task): Promise<ExecResult> {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const t0 = performance.now();
   try {
-    // Node 的 fetch(undici) 自动添加 Accept-Encoding 并解压 gzip/deflate
-    const resp = await fetch(task.url, {
-      method, headers, body, signal: ctrl.signal, redirect: "follow",
-    });
+    // 手动跟随重定向（最多 5 跳）：每跳执行前做 DNS 解析检查防 rebinding
+    // （公网 URL 302 跳 metadata/内网是经典 SSRF 跳板，fetch 自动跟随查不到）。
+    // 方法改写与 fetch 行为对齐：303 及 301/302 的 POST 改 GET 并丢 body，
+    // 307/308 保持方法与 body；跨主机时剥掉 Authorization/Cookie。
+    let resp: Response | null = null;
+    let curUrl = task.url;
+    let curMethod = method;
+    let curBody = body;
+    let curHeaders = headers;
+    for (let hop = 0; hop <= 5; hop++) {
+      await assertUrlAllowed(curUrl);
+      resp = await fetch(curUrl, {
+        method: curMethod, headers: curHeaders, body: curBody,
+        signal: ctrl.signal, redirect: "manual",
+      });
+      const loc = resp.headers.get("location");
+      if (![301, 302, 303, 307, 308].includes(resp.status) || !loc) break;
+      if (hop === 5) break; // 超过 5 跳：以最后一次 3xx 作为结果
+      const next = new URL(loc, curUrl);
+      if (!/^https?:$/.test(next.protocol)) break;
+      await resp.body?.cancel().catch(() => undefined);
+      if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && curMethod === "POST")) {
+        curMethod = "GET"; curBody = undefined;
+      }
+      if (next.host !== new URL(curUrl).host) {
+        curHeaders = { ...curHeaders };
+        for (const k of Object.keys(curHeaders)) {
+          if (["authorization", "cookie"].includes(k.toLowerCase())) delete curHeaders[k];
+        }
+      }
+      curUrl = next.toString();
+    }
+    resp = resp!;
     r.status_code = resp.status;
-    r.final_url = resp.url || task.url;
+    r.final_url = curUrl;
     // 流式限量读取：snippet 只需 2000 字、标题/挑战判定在头部，
     // 读满约 8KB 即 cancel 停读——慢速大响应不再把 timeout 窗口耗在
     // 无用数据上，解压炸弹单 chunk 也先按字节预算截断再 decode。

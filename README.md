@@ -37,6 +37,9 @@
 - 拟人化：UA 按任务固定（不再逐次随机）、`navigator.webdriver` 抹除、viewport/locale/timezone/dpr、每任务独立 `storageState` 持久化（跨次访问表现为回头客）、可选停留与滚动
 - **身份自洽**（浏览器模式）：UA / `sec-ch-ua` / `navigator.userAgentData` 由运行时 Chromium 主版本统一派生，避免「UA 说 Chrome/141、Client Hints 说 Chromium/156」这类真实浏览器不可能出现的矛盾。详见下方「浏览器身份一致性」
 - 密码保护：`PANEL_PASSWORD`（公网部署**必须设置**；登录签发 HttpOnly 会话 cookie，密码不存浏览器；未设密码且未显式设 `HOST` 时只绑 127.0.0.1）
+- 手动执行异步化：点「立即执行」立即返回、面板轮询结果（API 默认 202 + job 查询，`{sync:true}` 兼容旧同步调用）
+- SSH 主机指纹 TOFU：首次连接记录指纹、变更拒绝告警，「管理密钥」内可查看/重置
+- 更新日志见 [CHANGELOG.md](CHANGELOG.md)
 
 ## 本地运行（纯 HTTP 模式，无需浏览器）
 
@@ -131,7 +134,11 @@ PANEL_PASSWORD=your-password PORT=$PORT npm start
 | `DATA_DIR` | `./data` | 数据目录（store.db / profiles / screenshots，目录 700、库文件 600） |
 | `MAX_CONCURRENT_TASKS` | `10` | 全局执行并发上限（等待队列有界，超限保持到期下轮派发） |
 | `BROWSER_WAKE_GATE` | 开 | 浏览器唤醒门控开关（设 `0` 关闭） |
-| `ALLOW_PRIVATE_TARGETS` | 空 | 设 `1` 放行云 metadata/link-local 目标（默认拦截防 SSRF；loopback/私网默认放行，面板登录者等价内网访问，务必设密码） |
+| `ALLOW_PRIVATE_TARGETS` | 空 | 设 `1` 放行云 metadata/link-local 目标（默认拦截防 SSRF） |
+| `BLOCK_PRIVATE_TARGETS` | 空 | 设 `1` 额外拦截私网/loopback 目标（默认放行以支持内网保活；执行前 DNS 解析校验防 rebinding） |
+| `GIST_ENCRYPTION_KEY` | 空 | 设置后 Gist 推送内容 AES-256-GCM 加密，多部署须同口令 |
+| `SCREENSHOT_MAX_MB` | `200` | 截图总配额（0=不限），超限删最旧 |
+| `PROFILE_MAX_MB` | `100` | 浏览器 profile 总配额（0=不限） |
 | `BROWSER_MAX_CONCURRENCY` | `2` | 浏览器任务并发上限（共享一个 Chromium 的信号量） |
 | `BROWSER_IDLE_TTL` | `600` | 空闲多少秒后回收 Chromium 实例 |
 | `BROWSER_CHANNEL` | `chromium` | Playwright channel；失败自动回退到默认通道 |

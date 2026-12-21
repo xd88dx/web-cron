@@ -32,7 +32,9 @@
 - 数据备份：导出 / 导入 JSON
 - Gist 同步：把任务配置备份到 GitHub 私密 Gist / 从 Gist 恢复（Token 与 Gist ID 存 SQLite `settings` 表；只同步任务配置，不同步执行历史）。恢复为智能合并：名称+URL 相同的任务原位更新（沿用 id 与日志），其余新建，孤儿日志自动清理
 - Gist 自动同步：可选开启，任务变化后立即检查 + 每 60s 兜底（按配置间隔节流）；三方对比（本地 / Gist / 基线）决定自动推送、自动拉取或冲突跳过告警，多机轮换时不会把过时配置推上去覆盖新修改
-- 访问保护：设置 `PANEL_PASSWORD` 后需要密码登录（公网托管务必设置；本地 `python app.py` 未设密码且未显式设 `HOST` 时只绑 127.0.0.1，Procfile/waitress 路径绑 0.0.0.0 必须设密码）
+- 访问保护：设置 `PANEL_PASSWORD` 后需要密码登录（公网托管务必设置；未设密码公网绑定直接拒绝启动，`ALLOW_OPEN_PANEL=1` 可放行）
+- 多副本部署：DB 租约选主，只有 leader 执行定时任务，租约过期自动接管
+- Gist 可选加密：`GIST_ENCRYPTION_KEY` 设置后推送 AES-256-GCM 加密；`BLOCK_PRIVATE_TARGETS=1` 拦截私网目标
 - 执行并发有界（`MAX_CONCURRENT_TASKS` 默认 5）；云 metadata/link-local 目标默认拦截防 SSRF（`ALLOW_PRIVATE_TARGETS=1` 放行）；Gist Token 不回明文
 
 ## 本地运行
@@ -106,7 +108,7 @@ python app.py
 | PUT | `/api/tasks/<id>` | 编辑任务 |
 | DELETE | `/api/tasks/<id>` | 删除任务 |
 | POST | `/api/tasks/<id>/toggle` | 启动/暂停 |
-| POST | `/api/tasks/<id>/run` | 立即执行一次 |
+| POST | `/api/tasks/<id>/run` | 立即执行（默认异步 202，`GET /api/jobs/<job_id>` 轮询，`{sync:true}` 兼容旧同步） |
 | GET | `/api/tasks/<id>/history` | 执行日志（最近 50 条） |
 | GET | `/api/export` | 导出备份 JSON |
 | POST | `/api/import` | 导入备份 JSON |

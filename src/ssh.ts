@@ -1,8 +1,8 @@
 // ssh.ts —— SSH 命令执行（ssh2 纯 JS 库，密码 / 私钥两种认证，Windows/Linux 行为一致）
 // 任务按名称引用密钥（ssh_key_name）；密钥随 Gist 在多部署间同步，导出备份不含密钥。
 import { Client } from "ssh2";
-import { randomInt } from "node:crypto";
-import type { Task, SshKey, ExecResult } from "./types.js";
+import { randomInt, createHash } from "node:crypto";
+import type { Task, SshKey, SshHostKey, ExecResult } from "./types.js";
 
 export type ResolvedAuth =
   | { kind: "key"; privateKey: string; passphrase: string }
@@ -60,7 +60,15 @@ function baseResult(finalUrl: string): ExecResult {
   };
 }
 
-export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
+export interface HostKeyStore {
+  list: SshHostKey[];
+  // 首次见到指纹时记录（TOFU）；返回 Promise，连接成功后等待其落盘
+  record: (hostport: string, fingerprint: string) => Promise<void>;
+}
+
+export async function doSsh(
+  task: Task, keys: SshKey[], hostKeys?: HostKeyStore,
+): Promise<ExecResult> {
   const r = baseResult(task.url);
   const timeoutMs = task.timeout_seconds * 1000;
   const t0 = performance.now();
@@ -79,6 +87,24 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
     if (rejectPending) rejectPending(new Error("timeout"));
   }, timeoutMs);
   conn.on("error", () => { /* 常驻监听，防 ready 后二次 error 崩进程 */ });
+  // 主机指纹 TOFU：首次记录放行，变更拒绝（防中间人冒充目标机接收
+  // 命令/密码认证尝试）。服务器合法换机/重装后在面板「管理密钥」里
+  // 重置该主机指纹，下次连接重新记录。
+  const hostport = `${task.ssh_host}:${task.ssh_port}`;
+  let hostKeyError = "";
+  let recordPending: Promise<void> | null = null;
+  const hostVerifier = (key: Buffer): boolean => {
+    const fingerprint = createHash("sha256").update(key).digest("base64").replace(/=+$/, "");
+    const known = hostKeys?.list.find((k) => k.hostport === hostport);
+    if (!known) {
+      if (hostKeys) recordPending = hostKeys.record(hostport, fingerprint).catch(() => undefined);
+      return true;
+    }
+    if (known.fingerprint === fingerprint) return true;
+    hostKeyError = `SSH 主机指纹变更（${hostport}）：已记录 SHA256:${known.fingerprint}，` +
+      `本次 SHA256:${fingerprint}。若服务器已合法更换，请在「管理密钥」中重置该主机指纹`;
+    return false;
+  };
   try {
     const auth = resolveSshAuth(task, keys);
     await new Promise<void>((resolve, reject) => {
@@ -92,13 +118,13 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
         port: task.ssh_port,
         username: task.ssh_user,
         readyTimeout: timeoutMs,
-        // 不校验主机指纹（等价 StrictHostKeyChecking=no）
-        hostVerifier: (() => true) as never,
+        hostVerifier: hostVerifier as never,
         ...(auth.kind === "key"
           ? { privateKey: auth.privateKey, passphrase: auth.passphrase || undefined }
           : { password: auth.password }),
       });
     });
+    if (recordPending) await recordPending;
     const res = await new Promise<{ code: number | null; out: string; err: string }>(
       (resolve, reject) => {
         rejectPending = reject;
@@ -135,7 +161,8 @@ export async function doSsh(task: Task, keys: SshKey[]): Promise<ExecResult> {
       r.error = `exit ${res.code ?? "?"}` + (why ? `: ${why}` : "");
     }
   } catch (e) {
-    if (!timedOut && !r.error) r.error = String((e as Error)?.message || e);
+    if (hostKeyError) r.error = hostKeyError;
+    else if (!timedOut && !r.error) r.error = String((e as Error)?.message || e);
   } finally {
     clearTimeout(timer);
     try { conn.end(); } catch { /* noop */ }

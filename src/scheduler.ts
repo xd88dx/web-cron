@@ -41,11 +41,21 @@ export function runningCount(): number { return running.size; }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export function isRunning(id: number): boolean { return running.has(id); }
+export function runningIds(): Set<number> { return new Set(running); }
 
 // 单次执行：按 mode 分派，并处理「自动升级」与「环境降级」
 async function executeOnce(task: Task): Promise<ExecResult> {
   if (task.mode === "ssh") {
-    const res = await doSsh(task, read().sshKeys);
+    const res = await doSsh(task, read().sshKeys, {
+      list: read().sshHostKeys,
+      record: async (hostport, fingerprint) => {
+        await mutate((d) => {
+          if (!d.sshHostKeys.some((k) => k.hostport === hostport)) {
+            d.sshHostKeys.push({ hostport, fingerprint, first_seen: Date.now() });
+          }
+        });
+      },
+    });
     res.note = "SSH 命令";
     return res;
   }
@@ -204,4 +214,93 @@ export function startScheduler(): void {
 export function stopScheduler(): void {
   if (timer) clearInterval(timer);
   timer = null;
+}
+
+// ------------------------------------------------------------------ 异步手动执行 job
+// 手动「立即执行」默认异步：接口立即返回 job_id，后台执行，面板轮询状态。
+// 旧同步行为最坏挂连接约 12 分钟（6 次尝试 × 120s），代理超时后服务端
+// 仍在跑、用户却以为失败。job 记录只存内存（进程重启即失效，执行结果
+// 本身已落 history），保留最近 100 个，完成 10 分钟后过期清理。
+export interface RunJob {
+  job_id: string;
+  task_id: number;
+  status: "queued" | "running" | "done" | "error";
+  created_at: number;
+  finished_at: number | null;
+  result: ExecResult | null;
+  error: string;
+}
+const jobs = new Map<string, RunJob>();
+let jobSeq = 0;
+
+function pruneJobs(): void {
+  const cutoff = Date.now() - 10 * 60000;
+  for (const [id, j] of jobs) {
+    if (j.finished_at !== null && j.finished_at < cutoff) jobs.delete(id);
+  }
+  // 超 100 个时删最旧的已完成 job（Map 按插入序）
+  if (jobs.size > 100) {
+    for (const [id, j] of jobs) {
+      if (jobs.size <= 100) break;
+      if (j.finished_at !== null) jobs.delete(id);
+    }
+  }
+}
+
+export function getJob(jobId: string): RunJob | undefined {
+  pruneJobs();
+  return jobs.get(jobId);
+}
+
+// 启动异步执行；任务不存在/正在执行/队列满时抛错，接口层映射状态码。
+// status 初始值按当前并发占用判定 queued/running（供接口立即返回）。
+export function startRunJob(taskId: number): RunJob {
+  if (!getTask(taskId)) throw Object.assign(new Error("任务不存在"), { statusCode: 404 });
+  if (running.has(taskId)) {
+    throw Object.assign(new Error("任务正在执行中，请稍后再试"), { statusCode: 409 });
+  }
+  if (execQueueFull()) {
+    throw Object.assign(new Error("执行队列已满，请稍后再试"), { statusCode: 503 });
+  }
+  pruneJobs();
+  jobSeq += 1;
+  const job: RunJob = {
+    job_id: `job_${Date.now().toString(36)}_${jobSeq}`,
+    task_id: taskId,
+    status: activeExec >= MAX_CONCURRENT ? "queued" : "running",
+    created_at: Date.now(),
+    finished_at: null,
+    result: null,
+    error: "",
+  };
+  jobs.set(job.job_id, job);
+  // executeTask 内部同步占坑 running，调用后到首个 await 前状态一致；
+  // 这里不 await，后台跑完回填 job。
+  executeTask(taskId).then((res) => {
+    if (res) {
+      job.status = "done";
+      job.result = res;
+    } else {
+      // 占坑失败（与定时触发撞车）或任务被删
+      job.status = "error";
+      job.error = getTask(taskId) ? "任务正在执行中，请稍后再试" : "任务不存在";
+    }
+    job.finished_at = Date.now();
+    pruneJobs();
+  }).catch((e: any) => {
+    job.status = "error";
+    job.error = String(e?.message || e);
+    job.finished_at = Date.now();
+    pruneJobs();
+  });
+  // 排队转运行的中间态：acquireExec 拿到名额的时刻不好观测，
+  // 轮询方以 done/error 为终态，queued/running 均显示执行中即可。
+  if (job.status === "queued") {
+    const iv = setInterval(() => {
+      if (job.finished_at !== null) { clearInterval(iv); return; }
+      if (activeExec < MAX_CONCURRENT || !running.has(taskId)) job.status = "running";
+    }, 1000);
+    iv.unref?.();
+  }
+  return job;
 }

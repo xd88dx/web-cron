@@ -12,6 +12,9 @@ web-cron - 多功能 Cron 定时任务管理（定时访问设定的网址）
   APP_TIMEZONE            调度与展示时区，如 Asia/Shanghai（默认服务器本地时区）
   MAX_CONCURRENT_TASKS    同时执行的任务上限（默认 5）
   ALLOW_PRIVATE_TARGETS   =1 时允许访问云 metadata/链路本地地址（默认拦截，防 SSRF）
+  BLOCK_PRIVATE_TARGETS   =1 时拦截私网/loopback 目标（默认放行，保活场景需要）
+  ALLOW_OPEN_PANEL        =1 时允许无密码绑非本地地址（默认拒绝启动）
+  GIST_ENCRYPTION_KEY     设置时 Gist 内容 AES-256-GCM 加密推送/拉取解密
   WEB_CRON_USE_ENV_PROXY  =1 时 HTTP 请求走系统代理环境变量；默认直连
                           （旧名 CRONWEB_USE_ENV_PROXY 仍兼容）
 """
@@ -29,6 +32,9 @@ import random
 import sqlite3
 import threading
 import time
+import sys
+import uuid
+from collections import OrderedDict
 import zlib
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -83,6 +89,9 @@ try:
 except ValueError:
     MAX_CONCURRENT_TASKS = 5
 ALLOW_PRIVATE_TARGETS = os.environ.get("ALLOW_PRIVATE_TARGETS", "").strip() == "1"
+BLOCK_PRIVATE_TARGETS = os.environ.get("BLOCK_PRIVATE_TARGETS", "").strip() == "1"
+ALLOW_OPEN_PANEL = os.environ.get("ALLOW_OPEN_PANEL", "").strip() == "1"
+GIST_ENCRYPTION_KEY = os.environ.get("GIST_ENCRYPTION_KEY", "")
 
 # 全链路统一时区：调度、now_str、统计窗口、next_run_at 展示同一口径。
 # 旧实现调度用 APP_TIMEZONE、记录时间用服务器本地时区，免费托管 UTC +
@@ -98,6 +107,31 @@ if APP_TIMEZONE and ZoneInfo is not None:
 
 def now_dt():
     return datetime.now(APP_TZ) if APP_TZ else datetime.now().astimezone()
+
+def _is_local_host(host):
+    h = (host or "").strip().lower().strip("[]")
+    return h in ("", "127.0.0.1", "localhost", "::1") or h.startswith("127.")
+
+
+def _enforce_panel_guard():
+    # 无密码 + 绑非本地地址 = 面板裸奔（等价任意 URL 请求器），拒绝启动。
+    # 覆盖三条路径：显式 HOST=0.0.0.0 的 python app.py、Procfile 的
+    # waitress-serve（绑 0.0.0.0 且不设 HOST，按 argv 识别）、
+    # 以及任何以非本地 HOST 导入本模块的 WSGI 容器。
+    # 本地 python app.py 未设 HOST 时只绑 127.0.0.1，不受影响；
+    # 确需开放设 ALLOW_OPEN_PANEL=1。
+    if PANEL_PASSWORD or ALLOW_OPEN_PANEL:
+        return
+    host = os.environ.get("HOST", "").strip()
+    via_waitress = "waitress" in os.path.basename(sys.argv[0] or "")
+    if (host and not _is_local_host(host)) or via_waitress:
+        raise SystemExit(
+            "[web-cron] 拒绝启动：未设 PANEL_PASSWORD 却绑定非本地地址，"
+            "管理面板将对公网裸奔。请设置 PANEL_PASSWORD，"
+            "或确需开放时设 ALLOW_OPEN_PANEL=1。")
+
+
+_enforce_panel_guard()
 
 app = Flask(__name__)
 # SECRET_KEY 未设置时在 init_db 后随机生成并持久化到 settings 表；
@@ -121,12 +155,20 @@ def _ip_blocked(ip_str):
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return bool(ip.is_link_local or ip.is_multicast or ip.is_unspecified
-                or ip_str in ("169.254.169.254", "fd00:ec2::254"))
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified \
+            or ip_str in ("169.254.169.254", "fd00:ec2::254"):
+        return True
+    # BLOCK_PRIVATE_TARGETS=1: 私网/loopback/reserved 一并拦截
+    if BLOCK_PRIVATE_TARGETS and (ip.is_private or ip.is_loopback or ip.is_reserved):
+        return True
+    return False
 
 
 def check_target_url(url):
-    """目标是否允许访问；不允许时抛 ValueError。含 DNS 解析结果检查。"""
+    """目标是否允许访问；不允许时抛 ValueError。
+    DNS 解析的全部结果逐个校验（任一命中拦截即拒绝），重定向逐跳调用本函数复检；
+    注：校验与实际连接之间仍有 rebinding 时间窗，彻底消除需解析后直连 IP，
+    此处以全结果校验把窗口压到最小。"""
     if ALLOW_PRIVATE_TARGETS:
         return
     host = (urlparse(url).hostname or "").lower()
@@ -137,7 +179,7 @@ def check_target_url(url):
     try:
         ipaddress.ip_address(host)
         if _ip_blocked(host):
-            raise ValueError("禁止访问链路本地/metadata 地址")
+            raise ValueError("禁止访问链路本地/metadata/私网地址")
         return
     except ValueError as e:
         if "禁止" in str(e):
@@ -148,7 +190,7 @@ def check_target_url(url):
         return  # 解析失败交给请求本身报错，不在这里误杀
     for info in infos:
         if _ip_blocked(info[4][0]):
-            raise ValueError("禁止访问链路本地/metadata 地址（%s 解析到 %s）" % (host, info[4][0]))
+            raise ValueError("禁止访问链路本地/metadata/私网地址（%s 解析到 %s）" % (host, info[4][0]))
 
 
 class _GuardedRedirectHandler(urlrequest.HTTPRedirectHandler):
@@ -225,6 +267,11 @@ def init_db():
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS scheduler_lease(
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                owner TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_history_time ON history(run_at);
             """
@@ -291,6 +338,58 @@ def now_str():
 # ----------------------------------------------------------------------- 调度器
 
 scheduler = BackgroundScheduler(timezone=APP_TZ) if APP_TZ else BackgroundScheduler()
+
+# 多副本调度锁：DB 租约单行，owner=进程 uuid，TTL 90s、每 30s 续租。
+# 只有持租约的 leader 真正执行定时任务；抢不到的进程面板照常、调度静默，
+# 租约过期后自动接管。手动执行不受租约限制（用户显式触发）。
+_LEASE_OWNER = uuid.uuid4().hex
+_lease_is_leader = False
+_lease_lock = threading.Lock()
+
+
+def _try_acquire_lease():
+    # 抢/续租约：无行、已过期、或本进程持有时原子更新。返回是否 leader。
+    global _lease_is_leader
+    now = time.time()
+    try:
+        with closing(db()) as conn:
+            conn.execute(
+                "INSERT INTO scheduler_lease(id,owner,expires_at) VALUES(1,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,"
+                " expires_at=excluded.expires_at"
+                " WHERE scheduler_lease.expires_at < ? OR scheduler_lease.owner = ?",
+                (_LEASE_OWNER, now + 90, now, _LEASE_OWNER))
+            conn.commit()
+            row = conn.execute(
+                "SELECT owner FROM scheduler_lease WHERE id=1").fetchone()
+        leader = bool(row and row["owner"] == _LEASE_OWNER)
+    except Exception as e:
+        app.logger.error("调度租约抢占失败: %s", e)
+        leader = False
+    with _lease_lock:
+        was = _lease_is_leader
+        _lease_is_leader = leader
+    if leader and not was:
+        app.logger.info("已取得调度租约（leader），定时任务由本进程执行")
+        # 刚接管：立即对账补注册，避免等下一个 60s tick
+        try:
+            reconcile_scheduler()
+        except Exception:
+            pass
+    elif was and not leader:
+        app.logger.warning("调度租约已被其他进程接管，本进程调度静默")
+    return leader
+
+
+def is_scheduler_leader():
+    with _lease_lock:
+        return _lease_is_leader
+
+
+def _lease_renew_loop():
+    while True:
+        time.sleep(30)
+        _try_acquire_lease()
 
 
 # --------------------------------------------------------------------- cron 语义
@@ -453,7 +552,10 @@ def unschedule_task(task_id):
 
 def reconcile_scheduler():
     """调度对账：enabled 任务与 job 集合 diff，缺失补注册、多余移除。
-    注册失败不再永久静默不执行（旧实现只记日志、面板显示「等待调度」）。"""
+    注册失败不再永久静默不执行（旧实现只记日志、面板显示「等待调度」）。
+    仅 leader 跑对账，非 leader 不注册/不移除 job。"""
+    if not is_scheduler_leader():
+        return
     try:
         with closing(db()) as conn:
             rows = [dict(r) for r in conn.execute(
@@ -627,7 +729,12 @@ _exec_sem = threading.BoundedSemaphore(MAX_CONCURRENT_TASKS)
 def execute_task(task_id, scheduled=False):
     """执行任务（含重试），写历史并更新统计。供调度器与手动执行共用。
     同任务防重入；定时触发撞上手动执行时延后 60 秒补跑，不静默吞掉；
-    手动执行等并发名额超时返回 busy（路由转 503），不无限排队开线程。"""
+    手动执行等并发名额超时返回 busy（路由转 503），不无限排队开线程。
+    定时触发仅 leader 执行；非 leader 静默跳过（不写历史、不补跑，
+    leader 进程的同一 job 会正常触发）。"""
+    if scheduled and not is_scheduler_leader():
+        return dict(ok=False, skipped=True, status_code=None, duration_ms=0,
+                    error="非调度 leader，跳过", run_at=now_str(), snippet="")
     with _running_lock:
         busy_self = task_id in _running
         if not busy_self:
@@ -676,7 +783,9 @@ def execute_task(task_id, scheduled=False):
 
 
 def _reschedule_cron(task_id):
-    """cron 单次触发执行后重排下一次（仍启用时）。"""
+    """cron 单次触发执行后重排下一次（仍启用时）。仅 leader 重排。"""
+    if not is_scheduler_leader():
+        return
     try:
         with closing(db()) as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -873,7 +982,7 @@ def validate_payload(data):
         return None, "URL 缺少有效主机名"
     if not ALLOW_PRIVATE_TARGETS and (
             host.lower() in _BLOCKED_HOSTS or _ip_blocked(host)):
-        return None, "禁止访问云 metadata/链路本地地址"
+        return None, "禁止访问云 metadata/链路本地/私网地址"
     st = data.get("schedule_type") or "interval"
     if st not in ("interval", "cron"):
         return None, "调度类型无效"
@@ -1130,14 +1239,84 @@ def delete_task(task_id):
     return jsonify(ok=True)
 
 
+# 异步手动执行 job 状态：内存 dict（重启丢失，执行历史仍落库可查）。
+# 保留最近 100 个，已完成超过 1 小时的过期清理。
+_jobs = OrderedDict()
+_jobs_lock = threading.Lock()
+
+
+def _prune_jobs_locked():
+    cutoff = time.time() - 3600
+    for jid in [j for j, v in _jobs.items()
+                if v["status"] in ("done", "error") and v["finished_at"] < cutoff]:
+        del _jobs[jid]
+    while len(_jobs) > 100:
+        _jobs.popitem(last=False)
+
+
+def _run_job(job_id, task_id):
+    with _jobs_lock:
+        if job_id in _jobs:
+            _jobs[job_id]["status"] = "running"
+    try:
+        result = execute_task(task_id)
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            if job is None:
+                return
+            job["finished_at"] = time.time()
+            if result is None:
+                job["status"] = "error"
+                job["error"] = "任务不存在（执行前已被删除）"
+            elif result.get("busy"):
+                job["status"] = "error"
+                job["error"] = result["error"]
+                job["result"] = result
+            else:
+                job["status"] = "done"
+                job["result"] = result
+    except Exception as e:
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            if job is not None:
+                job["status"] = "error"
+                job["error"] = str(e)
+                job["finished_at"] = time.time()
+
+
 @app.post("/api/tasks/<int:task_id>/run")
 def run_task_now(task_id):
-    result = execute_task(task_id)
-    if result is None:
-        return jsonify(error="任务不存在"), 404
-    if result.get("busy"):
-        return jsonify(error=result["error"]), 503
-    return jsonify(result=result)
+    data = request.get_json(force=True, silent=True) or {}
+    if isinstance(data, dict) and data.get("sync"):
+        result = execute_task(task_id)
+        if result is None:
+            return jsonify(error="任务不存在"), 404
+        if result.get("busy"):
+            return jsonify(error=result["error"]), 503
+        return jsonify(result=result)
+    with closing(db()) as conn:
+        if conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone() is None:
+            return jsonify(error="任务不存在"), 404
+    job_id = uuid.uuid4().hex
+    with _jobs_lock:
+        _prune_jobs_locked()
+        _jobs[job_id] = dict(job_id=job_id, task_id=task_id, status="queued",
+                             result=None, error="", created_at=time.time(),
+                             finished_at=0)
+    threading.Thread(target=_run_job, args=(job_id, task_id), daemon=True).start()
+    return jsonify(job_id=job_id, status="queued"), 202
+
+
+@app.get("/api/jobs/<job_id>")
+def job_status(job_id):
+    with _jobs_lock:
+        _prune_jobs_locked()
+        job = _jobs.get(job_id)
+        if job is None:
+            return jsonify(error="job 不存在（可能已过期或服务重启）"), 404
+        return jsonify(job_id=job["job_id"], task_id=job["task_id"],
+                       status=job["status"], result=job["result"],
+                       error=job["error"])
 
 
 @app.delete("/api/tasks/<int:task_id>/history")
@@ -1403,6 +1582,43 @@ def hash_like_local(tasks):
 
 # ------------------------------------------------------------------ 推 / 拉核心（端点与自动同步共用）
 
+def _gist_encrypt(plaintext):
+    """AES-256-GCM 加密，格式与 Node/Worker 版一致：
+    JSON {enc:"aes-256-gcm", iv:<b64 12字节>, data:<b64 密文+tag>}，
+    密钥 = 口令 SHA-256。"""
+    import base64
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = hashlib.sha256(GIST_ENCRYPTION_KEY.encode("utf-8")).digest()
+    iv = os.urandom(12)
+    ct = AESGCM(key).encrypt(iv, plaintext.encode("utf-8"), None)
+    return json.dumps({"enc": "aes-256-gcm",
+                       "iv": base64.b64encode(iv).decode(),
+                       "data": base64.b64encode(ct).decode()})
+
+
+def _gist_decrypt(content):
+    """识别加密格式并解密；明文原样返回。解密失败抛 GistError 明确报错。"""
+    try:
+        obj = json.loads(content)
+    except Exception:
+        return content
+    if not (isinstance(obj, dict) and obj.get("enc") == "aes-256-gcm"):
+        return content
+    if not GIST_ENCRYPTION_KEY:
+        raise GistError("Gist 内容已加密，但本机未设 GIST_ENCRYPTION_KEY，无法解密")
+    import base64
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        key = hashlib.sha256(GIST_ENCRYPTION_KEY.encode("utf-8")).digest()
+        pt = AESGCM(key).decrypt(base64.b64decode(obj["iv"]),
+                                 base64.b64decode(obj["data"]), None)
+        return pt.decode("utf-8")
+    except GistError:
+        raise
+    except Exception:
+        raise GistError("Gist 内容解密失败：GIST_ENCRYPTION_KEY 不正确或内容损坏")
+
+
 def gist_push_core(now, reason):
     g = gist_config()
     if not g["token"]:
@@ -1413,6 +1629,11 @@ def gist_push_core(now, reason):
         dict(app="web-cron", version=1, exported_at=now, tasks=tasks),
         ensure_ascii=False, indent=2,
     )
+    if GIST_ENCRYPTION_KEY:
+        try:
+            content = _gist_encrypt(content)
+        except Exception as e:
+            raise GistError("Gist 加密失败（需 cryptography 库）: %s" % e)
     files = {GIST_FILE: {"content": content}}
     try:
         if g["gist_id"]:
@@ -1451,6 +1672,7 @@ def gist_pull_core(now, reason):
         raise GistError("读取 Gist 全文失败：%s" % e)
     if not content:
         raise GistError("Gist 中没有找到 %s" % GIST_FILE)
+    content = _gist_decrypt(content)
     try:
         data = json.loads(content)
     except Exception:
@@ -1580,6 +1802,11 @@ def _auto_sync_once(trigger):
         return
     remote_tasks = None
     if content:
+        try:
+            content = _gist_decrypt(content)
+        except GistError as e:
+            _record_sync("自动同步失败：" + str(e))
+            return
         try:
             d = json.loads(content)
             if isinstance(d, dict) and isinstance(d.get("tasks"), list):
@@ -1734,9 +1961,14 @@ def gist_pull():
 init_db()
 _gist_auto_enabled = bool(gist_config()["auto"])
 scheduler.start()
-with closing(db()) as conn:
-    _boot_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE enabled=1")]
-schedule_many(_boot_rows)
+# 先抢调度租约再注册 job：非 leader 不注册，避免多副本重复触发；
+# 之后租约线程每 30s 续租/抢占，接管时 _try_acquire_lease 内对账补注册。
+_try_acquire_lease()
+threading.Thread(target=_lease_renew_loop, daemon=True).start()
+if is_scheduler_leader():
+    with closing(db()) as conn:
+        _boot_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE enabled=1")]
+    schedule_many(_boot_rows)
 # 调度对账：每 60 秒 diff enabled 任务与 job 集合，注册失败自愈
 scheduler.add_job(reconcile_scheduler, "interval", seconds=60,
                   id="scheduler_reconcile_tick")
@@ -1755,7 +1987,8 @@ if __name__ == "__main__":
         host = "0.0.0.0" if PANEL_PASSWORD else "127.0.0.1"
         if not PANEL_PASSWORD:
             print("[web-cron] 未设 PANEL_PASSWORD，仅监听 127.0.0.1；"
-                  "公网部署请设密码或显式 HOST=0.0.0.0")
+                  "公网部署请设 PANEL_PASSWORD（显式 HOST=0.0.0.0 无密码将拒绝启动，"
+                  "确需开放设 ALLOW_OPEN_PANEL=1）")
     try:
         from waitress import serve
         serve(app, host=host, port=port, threads=8)

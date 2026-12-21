@@ -16,6 +16,11 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 APP_TIMEZONE = "Asia/Shanghai"
 # PANEL_PASSWORD 必须用 `wrangler secret put PANEL_PASSWORD` 设置，不要写在这里；
 # 未设置时全部 API 返回 503（fail-closed），面板不可用
+# GIST_ENCRYPTION_KEY 可选：`wrangler secret put GIST_ENCRYPTION_KEY` 设置后，
+# Gist 推送内容 AES-256-GCM 加密（与 Node 版同格式）；多部署同步须设同一口令，
+# 拉取密文时未设/设错会明确报错。不要写在这里。
+# BLOCK_PRIVATE_TARGETS 可选 var：设 "1" 拦截私网/loopback 字面地址
+# （默认只拦云 metadata/link-local；域名解析到私网 Worker 无法校验）
 
 # Workers Logs 可观测性：scheduled/API 异常 console.error 可在 Dashboard 查看
 [observability]

@@ -116,7 +116,9 @@ export interface StoreData {
   tasks: Task[];
   history: HistoryEntry[];
   sshKeys: SshKey[];
-  // Gist 同步配置（token / gist_id），随 store.json 持久化
+  // SSH 主机指纹 TOFU 记录（本机信任锚，不随 Gist 同步）
+  sshHostKeys: SshHostKey[];
+  // Gist 同步配置（token / gist_id），随 store.db 持久化
   gist: GistConfig;
 }
 
@@ -134,4 +136,11 @@ export interface SshKey {
   private_key: string;
   passphrase: string;
   created_at: number;
+}
+
+// SSH 主机指纹（TOFU）：首次连接记录，变更拒绝；重置后下次连接重新记录
+export interface SshHostKey {
+  hostport: string;    // "host:port"
+  fingerprint: string; // SHA256 base64（OpenSSH 格式，不带 SHA256: 前缀与尾部 =）
+  first_seen: number;
 }

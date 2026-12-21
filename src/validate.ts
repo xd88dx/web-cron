@@ -1,5 +1,6 @@
 // validate.ts —— 任务输入校验与规范化
 import { validateCron } from "./cron.js";
+import { assertUrlAllowedSync } from "./netguard.js";
 import type { Mode, Task, WaitUntil } from "./types.js";
 
 const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"];
@@ -38,19 +39,6 @@ function str(v: unknown, label: string, max: number): string {
   return t;
 }
 
-// SSRF 边界：云 metadata / link-local 默认拦截（面板被攻破或误填时不至于
-// 直达云凭据端点）；loopback/私网放行——个人保活/内网探测是本产品定位。
-// 确需访问 metadata/link-local 时设 ALLOW_PRIVATE_TARGETS=1 显式放行。
-const BLOCKED_HOSTS = new Set(["169.254.169.254", "metadata.google.internal", "metadata.goog"]);
-function assertUrlAllowed(url: string): void {
-  if (process.env.ALLOW_PRIVATE_TARGETS === "1") return;
-  const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const linkLocal = host.startsWith("169.254.") || host.startsWith("fe80:");
-  if (BLOCKED_HOSTS.has(host) || linkLocal) {
-    throw new Error("URL 指向云 metadata / link-local 地址，已拦截（确需访问设 ALLOW_PRIVATE_TARGETS=1）");
-  }
-}
-
 export function validateTask(data: any): TaskFields {
   const d = data && typeof data === "object" ? data : {};
   const name = str(d.name, "名称", 200).trim();
@@ -79,7 +67,7 @@ export function validateTask(data: any): TaskFields {
     try {
       if (!new URL(url).hostname) throw new Error("bad host");
     } catch { throw new Error("URL 缺少有效主机名"); }
-    assertUrlAllowed(url);
+    assertUrlAllowedSync(url);
   }
   const headersRaw = str(d.headers, "请求头", 8192);
   const bodyRaw = str(d.body, "请求体", 65536);

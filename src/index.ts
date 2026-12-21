@@ -14,7 +14,7 @@ import {
   initStore, read, mutate, stats, getTask, historyFor, makeTask,
   screenshotsDir, removeScreenshots, removeTaskArtifacts, sweepOrphanArtifacts, drainStore,
 } from "./store.js";
-import { executeTask, startScheduler, stopScheduler, isRunning, runningCount } from "./scheduler.js";
+import { executeTask, startScheduler, stopScheduler, isRunning, runningCount, runningIds, startRunJob, getJob } from "./scheduler.js";
 import {
   pushCore, pullCore, scheduleMutationSync, startAutoSync, stopAutoSync,
 } from "./gistsync.js";
@@ -359,9 +359,21 @@ app.post("/api/tasks/:id/toggle", async (req, reply) => {
   return json(reply, { ok: true, ...r });
 });
 
+// 手动执行默认异步：立即返回 202 + job_id，后台执行，GET /api/jobs/:id 轮询。
+// 兼容旧同步调用：body {sync:true} 或 ?sync=1 时同步返回 {result}。
 app.post("/api/tasks/:id/run", async (req, reply) => {
   const id = Number((req.params as any).id);
   if (!getTask(id)) return fail(reply, "任务不存在", 404);
+  const q = new URL(req.url, "http://x").searchParams;
+  const sync = q.get("sync") === "1" || (req.body as any)?.sync === true;
+  if (!sync) {
+    try {
+      const job = startRunJob(id);
+      return json(reply, { job_id: job.job_id, task_id: id, status: job.status }, 202);
+    } catch (e: any) {
+      return fail(reply, String(e?.message || e), Number(e?.statusCode) || 503);
+    }
+  }
   if (isRunning(id)) return fail(reply, "任务正在执行中，请稍后再试", 409);
   let res;
   try { res = await executeTask(id); }
@@ -373,6 +385,16 @@ app.post("/api/tasks/:id/run", async (req, reply) => {
       : fail(reply, "任务不存在", 404);
   }
   return json(reply, { result: res });
+});
+
+app.get("/api/jobs/:job_id", async (req, reply) => {
+  const job = getJob(String((req.params as any).job_id || ""));
+  if (!job) return fail(reply, "job 不存在或已过期", 404);
+  return json(reply, {
+    job_id: job.job_id, task_id: job.task_id, status: job.status,
+    created_at: job.created_at, finished_at: job.finished_at,
+    result: job.result, error: job.error,
+  });
 });
 
 app.get("/api/tasks/:id/history", async (req, reply) => {
@@ -464,6 +486,24 @@ app.delete("/api/sshkeys/:id", async (req, reply) => {
   });
   if (!ok) return fail(reply, "密钥不存在", 404);
   scheduleMutationSync();
+  return json(reply, { ok: true });
+});
+
+// SSH 主机指纹（TOFU 本机信任锚，不随 Gist 同步）：列表与重置。
+// 服务器合法更换后重置，下次连接重新记录新指纹。
+app.get("/api/ssh-hostkeys", async (_req, reply) => {
+  return json(reply, { hostkeys: read().sshHostKeys, timezone: TZ });
+});
+
+app.delete("/api/ssh-hostkeys/:hostport", async (req, reply) => {
+  const hostport = decodeURIComponent(String((req.params as any).hostport || ""));
+  const ok = await mutate((db) => {
+    const i = db.sshHostKeys.findIndex((k) => k.hostport === hostport);
+    if (i < 0) return false;
+    db.sshHostKeys.splice(i, 1);
+    return true;
+  });
+  if (!ok) return fail(reply, "该主机指纹不存在", 404);
   return json(reply, { ok: true });
 });
 
@@ -570,8 +610,12 @@ app.get("/api/screenshot", async (req, reply) => {
 
 async function main() {
   initStore();
-  // 启动清扫历史遗留的孤儿截图/profile（不阻塞启动）
-  sweepOrphanArtifacts().catch(() => undefined);
+  // 启动清扫历史遗留的孤儿截图/profile（不阻塞启动），之后每 6 小时
+  // 定期清扫+配额回收（截图/profile 总量上限见 store.ts）
+  sweepOrphanArtifacts(runningIds()).catch(() => undefined);
+  setInterval(() => {
+    sweepOrphanArtifacts(runningIds()).catch(() => undefined);
+  }, 6 * 3600000).unref?.();
   await app.listen({ port: PORT, host: HOST });
   console.log(`[http] web-cron 已启动 http://${HOST}:${PORT} · 时区 ${TZ}`);
   if (!PASSWORD) {

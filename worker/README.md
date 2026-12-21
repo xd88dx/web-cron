@@ -55,6 +55,9 @@ curl --noproxy '*' "http://127.0.0.1:8799/cdn-cgi/handler/scheduled?cron=*+*+*+*
 | `PANEL_PASSWORD` | secret | 管理面板密码，**必须设置**；未设置时全部 `/api/*` 返回 503（fail-closed） |
 | `APP_TIMEZONE` | var | cron 表达式判定时区。本仓库 `wrangler.toml` 已设为 `Asia/Shanghai`；**只有删掉该 var 时**，代码才兜底为 `UTC` |
 | `DB` | D1 binding | 任务与历史数据，见 `wrangler.toml` |
+| `GIST_ENCRYPTION_KEY` | secret | 可选；设置后 Gist 推送 AES-256-GCM 加密，多部署同口令 |
+| `BLOCK_PRIVATE_TARGETS` | var | 可选 `1` 拦截私网/loopback 字面地址（Worker 无法 DNS 校验，rebinding 为平台边界） |
+| `ALLOW_PRIVATE_TARGETS` | var | 可选 `1` 放行 metadata/link-local（默认拦截） |
 
 ## 功能清单
 
@@ -78,7 +81,7 @@ curl --noproxy '*' "http://127.0.0.1:8799/cdn-cgi/handler/scheduled?cron=*+*+*+*
 
 与完整版路径一致：`GET/POST /api/tasks`（列表只回展示字段，不含 headers/body）、
 `GET/PUT/DELETE /api/tasks/<id>`（GET 为完整详情）、
-`POST /api/tasks/<id>/toggle`、`POST /api/tasks/<id>/run`、
+`POST /api/tasks/<id>/toggle`、`POST /api/tasks/<id>/run`（默认异步 202，`GET /api/jobs/<job_id>` 轮询，`{sync:true}` 兼容旧同步）、
 `POST /api/tasks/reorder`、`POST /api/tasks/batch-group`、
 `GET/DELETE /api/tasks/<id>/history`（DELETE 清空日志）、
 `GET /api/export`、`POST /api/import`、`POST /api/login`、`POST /api/logout`、

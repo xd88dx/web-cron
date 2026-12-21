@@ -11,6 +11,7 @@ import { parseHeaders } from "./validate.js";
 import { profilesDir, screenshotsDir } from "./store.js";
 import { looksLikeChallenge } from "./http.js";
 import * as blitzgate from "./blitzgate.js";
+import { assertUrlAllowed } from "./netguard.js";
 import type { Task, ExecResult } from "./types.js";
 
 export interface BrowserState {
@@ -297,7 +298,12 @@ async function executeBrowserInner(task: Task, onContext?: (ctx: any) => void): 
 
     let gotoError = "";
     let gateHeader = "";   // blitz 休眠网关标记（x-blitz-gate），普通站点恒为空
+    // goto 前做 DNS 解析检查防 rebinding；页面子资源/重定向由 Chromium
+    // 自行加载，无法逐跳校验（注释明示残余面），主文档目标先挡住。
+    try { await assertUrlAllowed(task.url); }
+    catch (e: any) { gotoError = String(e?.message || e); }
     try {
+      if (gotoError) throw new Error(gotoError);
       const resp = await page.goto(task.url, {
         waitUntil: task.browser_wait_until, timeout: timeoutMs,
       });

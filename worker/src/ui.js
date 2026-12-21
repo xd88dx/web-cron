@@ -108,6 +108,10 @@ button.spin svg{animation:spin .8s linear infinite}
 #logBody{overflow-x:auto}
 #logBody table{min-width:640px}
 @media (max-width:720px){
+  header{flex-wrap:wrap;row-gap:8px}
+  .brand{white-space:nowrap;flex:none}
+  .brand small{display:none}
+  header button{white-space:nowrap}
   header{padding:12px 14px}
   main{padding:14px 10px}
   .grid2,.grid3{grid-template-columns:1fr}
